@@ -170,9 +170,9 @@ def coverage_from_report(data):
             if cov.get("skipped"):
                 return False
     try:
-        if rate is not None and float(rate) >= 1.0:
+        if rate is not None and float(rate) == 1.0:
             return True
-        if rate is not None and float(rate) < 1.0:
+        if rate is not None and float(rate) != 1.0:
             return False
     except (TypeError, ValueError):
         pass
@@ -193,13 +193,49 @@ def coverage_from_report(data):
 # --------------------------------------------------------------------------
 # commands
 # --------------------------------------------------------------------------
+def validate_artifact(path, digest, label):
+    if not path or not digest or not Path(path).is_file():
+        die(f"missing {label}")
+    if sha256_file(Path(path)) != digest:
+        die(f"{label} changed since it was recorded")
+
+
+def validate_frozen(step):
+    validate_artifact(step["criteria_file"], step["criteria_sha256"], "criteria")
+    if step.get("harness_path"):
+        validate_artifact(step["harness_path"], step["harness_sha256"], "harness")
+
+
+def validate_review(step):
+    validate_artifact(step.get("review_report"), step.get("review_report_sha256"), "OCR report")
+
+
+def validate_evidence(step):
+    ev = step.get("evidence") or {}
+    validate_artifact(ev.get("path"), ev.get("sha256"), "evidence")
+
+
+def expected_head(state):
+    return next((s["commit"] for s in reversed(state["steps"])
+                 if s["status"] == "committed" and s.get("commit")), state["task_base_commit"])
+
+
+def validate_history(state):
+    if git_out("rev-parse", "HEAD") != expected_head(state):
+        die("HEAD differs from recorded committed history")
+
+
 def cmd_init(args):
     f = state_file()
     if f.exists() and not args.force:
         die("state already exists; use --force to reinitialize")
     if worktree_dirty() and not args.allow_dirty:
         die("working tree is not clean; commit/stash changes or pass --allow-dirty")
-    task_base = git_out("rev-parse", args.task_base)
+    task_base = git_out("rev-parse", args.task_base + "^{commit}")
+    if task_base != git_out("rev-parse", "HEAD"):
+        die("task base must equal HEAD")
+    if args.retry_budget < 1:
+        die("retry budget must be positive")
     state = {
         "version": STATE_VERSION,
         "task_base_commit": task_base,
@@ -216,6 +252,13 @@ def cmd_init(args):
 
 def cmd_freeze(args):
     state = load_state()
+    if state.get("final", {}).get("completed"):
+        die("task already finalized")
+    if any(s["status"] not in ("committed", "skipped") for s in state["steps"]):
+        die("previous step is unfinished")
+    validate_history(state)
+    if not args.step or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in args.step):
+        die("invalid step id")
     if any(str(s["id"]) == str(args.step) for s in state["steps"]):
         die(f"step {args.step} already exists")
     if args.type == "code" and worktree_dirty():
@@ -256,6 +299,7 @@ def cmd_freeze(args):
         "commit_tree": None,
         "note": "",
     }
+    state["final"] = {}
     state["steps"].append(step)
     save_state(state)
     print(f"frozen step {step['id']} ({step['type']}): criterion_sha256={step['criteria_sha256']} base={step['step_base_commit']}")
@@ -275,11 +319,15 @@ def cmd_snapshot(args):
         die("no-code step does not need a snapshot; run review --no-code then verify")
     if step["step_base_commit"] != git_out("rev-parse", "HEAD"):
         die("HEAD has moved from step_base_commit; run recover/status before snapshotting")
+    validate_frozen(step)
     remove_worktree(step.get("candidate_worktree"))
     round_no = step["round"] + 1
     tree = workspace_tree_hash()
     base_tree = git_out("rev-parse", step["step_base_commit"] + "^{tree}")
     if tree == base_tree:
+        state["rounds_used"] += 1
+        step.update(status="failed", verdict="FAIL", round=round_no)
+        save_state(state)
         die("no workspace changes for a code step; this is a FAIL, not a no-code step")
     candidate = run(["git", "commit-tree", tree, "-p", step["step_base_commit"],
                      "-m", f"vsl candidate: step {step['id']} round {round_no}"]).stdout.strip()
@@ -320,12 +368,16 @@ def cmd_review(args):
         die(f"step must be in 'reviewing' status (snapshot first); current: {step['status']}")
     if not shutil.which("ocr"):
         die("ocr CLI not found in PATH", 2)
-    bg = args.background or step["name"]
+    validate_frozen(step)
+    bg = args.background or Path(step["criteria_file"]).read_text(encoding="utf-8")
     report = git_dir() / "vsl" / "reports" / f"step-{step['id']}-r{step['round']}.json"
     report.parent.mkdir(parents=True, exist_ok=True)
     cmd = [shutil.which("ocr") or "ocr", "review", "--audience", "agent", "--analysis", "--format", "json",
            "--from", step["step_base_commit"], "--to", step["candidate_commit"],
            "--output", str(report), "--background", bg]
+    report.unlink(missing_ok=True)
+    step.update(review_id=None, review_report=None, review_report_sha256=None, review_coverage_ok=None)
+    save_state(state)
     p = run(cmd, check=False)
     if p.returncode != 0:
         step["note"] = f"OCR failed: {(p.stderr or p.stdout).strip()[:500]}"
@@ -334,8 +386,10 @@ def cmd_review(args):
         sys.exit(p.returncode or 1)
     try:
         data = json.loads(report.read_text(encoding="utf-8"))
-    except Exception:
-        data = {}
+    except (OSError, ValueError):
+        die("invalid OCR JSON report")
+    if not isinstance(data, dict) or not data:
+        die("empty or invalid OCR report")
     rid = find_key(data, ["review_id", "session_id", "run_id"]) or new_review_id()
     cov = coverage_from_report(data)
     step["review_id"] = rid
@@ -349,10 +403,15 @@ def cmd_review(args):
 def cmd_verify(args):
     state = load_state()
     step = find_step(state, args.step)
+    if step["status"] != "reviewing":
+        die("verification requires reviewing status")
+    validate_frozen(step)
+    if args.fail == args.pass_:
+        die("specify exactly one of --pass or --fail")
     if not args.evidence:
         die("--evidence <file> is required")
     ev = Path(args.evidence)
-    if not ev.is_file():
+    if not ev.is_file() or not ev.read_bytes().strip():
         die(f"evidence file not found: {ev}")
     if args.fail:
         step["verdict"] = "FAIL"
@@ -378,6 +437,13 @@ def cmd_verify(args):
             die("no active snapshot for verification")
         if not step.get("review_report"):
             die("OCR review has not run for this snapshot")
+        validate_review(step)
+        if git_out("rev-parse", "HEAD") != step["step_base_commit"]:
+            die("HEAD moved since snapshot")
+        if git_out("status", "--porcelain", cwd=step["candidate_worktree"]):
+            die("candidate worktree is dirty")
+        if git_out("rev-parse", "HEAD", cwd=step["candidate_worktree"]) != step["candidate_commit"]:
+            die("candidate worktree HEAD changed")
         if workspace_tree_hash() != step["candidate_tree_hash"]:
             die("workspace changed since snapshot; re-snapshot and re-review before PASS")
         cov = step.get("review_coverage_ok")
@@ -413,11 +479,17 @@ def cmd_commit(args):
     step = find_step(state, args.step)
     if step["status"] != "ready_to_commit":
         die(f"step must be ready_to_commit; current: {step['status']}")
+    validate_frozen(step)
+    validate_evidence(step)
     if step["type"] == "no-code":
+        validate_history(state)
+        if worktree_dirty():
+            die("no-code step has workspace changes")
         step["status"] = "committed"
         save_state(state)
         print("no-code step: no commit needed; step closed")
         return
+    validate_review(step)
     if git_out("rev-parse", "HEAD") != step["step_base_commit"]:
         die("HEAD != step_base_commit; history moved unexpectedly; run status/recover")
     cur_tree = workspace_tree_hash()
@@ -485,8 +557,13 @@ def cmd_skip(args):
     step = find_step(state, args.step)
     if not step["optional"]:
         die("only optional steps may be skipped")
-    if step["status"] == "committed":
-        die("cannot skip a committed step")
+    if step["status"] not in ("executing", "failed", "reviewing", "blocked"):
+        die("cannot skip step in current status")
+    validate_history(state)
+    if worktree_dirty():
+        die("clean workspace before skipping")
+    if not args.reason.strip():
+        die("skip requires a reason")
     step["status"] = "skipped"
     step["note"] = args.reason or "skipped"
     save_state(state)
@@ -496,6 +573,8 @@ def cmd_skip(args):
 def cmd_block(args):
     state = load_state()
     step = find_step(state, args.step)
+    if step["status"] not in ("executing", "failed", "reviewing"):
+        die("cannot block step in current status")
     step["status"] = "blocked"
     step["note"] = args.reason or "blocked"
     save_state(state)
@@ -509,24 +588,36 @@ def cmd_finalize_ocr(args):
             die(f"step {s['id']} is not finished ({s['status']}); run finalize-ocr after all steps")
     if not shutil.which("ocr"):
         die("ocr CLI not found in PATH")
+    validate_history(state)
+    if worktree_dirty():
+        die("working tree is dirty")
+    reviewed_head = git_out("rev-parse", "HEAD")
+    reviewed_tree = git_out("rev-parse", reviewed_head + "^{tree}")
+    state["final"] = {}
+    save_state(state)
     report = git_dir() / "vsl" / "reports" / "final.json"
+    report.unlink(missing_ok=True)
     report.parent.mkdir(parents=True, exist_ok=True)
     cmd = [shutil.which("ocr") or "ocr", "review", "--audience", "agent", "--analysis", "--format", "json",
-           "--from", state["task_base_commit"], "--to", "HEAD",
+           "--from", state["task_base_commit"], "--to", reviewed_head,
            "--output", str(report), "--background", args.background or "final integration review"]
     p = run(cmd, check=False)
     if p.returncode != 0:
         die(f"final OCR failed: {(p.stderr or p.stdout).strip()[:500]}", p.returncode or 1)
     try:
         data = json.loads(report.read_text(encoding="utf-8"))
-    except Exception:
-        data = {}
+    except (OSError, ValueError):
+        die("invalid final OCR JSON report")
+    if not isinstance(data, dict) or not data:
+        die("empty or invalid final OCR report")
+    if git_out("rev-parse", "HEAD") != reviewed_head:
+        die("HEAD moved during final review")
     state["final"] = {
         "ocr_report": str(report),
         "ocr_report_sha256": sha256_file(report),
         "review_id": find_key(data, ["review_id", "session_id", "run_id"]) or new_review_id(),
-        "head": git_out("rev-parse", "HEAD"),
-        "tree": git_out("rev-parse", "HEAD^{tree}"),
+        "head": reviewed_head,
+        "tree": reviewed_tree,
         "coverage_complete": coverage_from_report(data),
     }
     save_state(state)
@@ -542,9 +633,27 @@ def cmd_finalize(args):
         die("working tree is not clean at finalization")
     if not args.evidence or not Path(args.evidence).is_file():
         die("--evidence <file> is required")
+    validate_history(state)
+    if not state["steps"]:
+        die("no steps registered")
+    if not Path(args.evidence).read_bytes().strip():
+        die("empty final evidence")
+    for step in state["steps"]:
+        validate_frozen(step)
+        if step["status"] == "committed":
+            validate_evidence(step)
+            if step["type"] == "code":
+                validate_review(step)
     has_code = any(s["status"] == "committed" and s["type"] == "code" for s in state["steps"])
     if has_code and not state.get("final", {}).get("ocr_report"):
         die("run 'vsl finalize-ocr' before finalize for code steps")
+    if has_code:
+        final = state["final"]
+        validate_artifact(final.get("ocr_report"), final.get("ocr_report_sha256"), "final OCR report")
+        if final.get("head") != git_out("rev-parse", "HEAD") or final.get("tree") != git_out("rev-parse", "HEAD^{tree}"):
+            die("final OCR is stale")
+        if final.get("coverage_complete") is not True and not args.coverage_ok:
+            die("final coverage incomplete or unknown; manually review and attest --coverage-ok")
     required = {
         "ocr_verified": args.ocr_verified,
         "invariants_ok": args.invariants_ok,
@@ -668,6 +777,7 @@ def main():
     for name in ["ocr-verified", "invariants-ok", "regression-ok",
                  "requirement-checked", "isolation-checked"]:
         p.add_argument("--" + name, dest=name.replace("-", "_"), action="store_true")
+    p.add_argument("--coverage-ok", action="store_true")
     p.set_defaults(func=cmd_finalize)
 
     p = sub.add_parser("status")
