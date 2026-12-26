@@ -1,210 +1,216 @@
 ---
 name: verified-step-loop
-description: Framework-agnostic looped execution and verification workflow (works with pi, Claude Code, Codex, and any agent framework). Break work into business-isolated steps; each step runs a closed loop of "main agent plans and dispatches -> execution agent implements -> OCR performs independent review -> main agent verifies and adjudicates", with acceptance criteria and test baselines frozen up front and an immutable candidate snapshot binding every PASS to a specific Git tree. Proceed to the next step only when the main agent confirms PASS; on FAIL, send evidence back to the execution agent, fix, and re-review until it passes. After PASS, use gac to commit (pushing is optional and never required). End with mandatory final integration acceptance covering Global Invariants and cumulative regression. Trigger when the user asks for "looped execution verification", "step-by-step verification", "verify each step before moving on", "step by step verify", or when a task has multiple verifiable stages and the framework supports subagents — even if the user does not explicitly say "loop verification".
+description: Framework-agnostic looped execution and verification workflow (pi, Claude Code, Codex, any agent framework). Break work into business-isolated steps; each step runs "main agent plans and dispatches -> execution agent implements -> immutable candidate snapshot (candidate commit + detached worktree) -> OCR range review -> main agent verifies and adjudicates", with acceptance criteria and test baselines frozen up front. PASS binds step_base_commit, candidate_commit, candidate_tree_hash, and review_id; the committed Git tree must equal the reviewed tree, and any change invalidates PASS. After PASS, use gac to commit (pushing is optional, never required). End with mandatory final integration acceptance covering Global Invariants and cumulative regression. Use for stepwise delivery with per-step verification; trigger on "looped execution verification", "step-by-step verification", "step by step verify", or multi-stage tasks with subagent support.
 ---
 
-# Looped Execution & Verification (Main → Execute → OCR Review → Adjudicate → PASS before next step)
+# Looped Execution & Verification (Main → Execute → Snapshot → OCR Review → Adjudicate → PASS)
 
-**Core mechanism**: Every step runs a closed loop: "main agent plans and dispatches → execution agent implements → main agent captures an immutable candidate snapshot → OCR reviews that snapshot → main agent verifies and adjudicates". The acceptance criteria and test baseline are frozen before execution. A PASS is bound to `base_commit`, `candidate_tree_hash`, and `review_id`; the committed Git tree must equal the reviewed tree, and any content change invalidates the PASS. OCR is the independent reviewer (a separate model / provider, sharing no execution context) and replaces a traditional verification subagent. After **PASS**, the main agent commits with `gac` (pushing is optional). On **FAIL**, evidence goes back to the execution agent, then a new snapshot is taken and OCR review runs again. After all steps, a **mandatory final integration acceptance** verifies Global Invariants and cumulative regression.
+**Core mechanism**: Every step runs a closed loop: main agent plans and dispatches → execution agent implements → main agent freezes an **immutable candidate snapshot** (a candidate commit object built from a temporary index, plus a detached worktree) → OCR reviews the fixed commit range `step_base_commit..candidate_commit` → main agent verifies and adjudicates. Acceptance criteria and test baselines are frozen before execution. **PASS is bound to `(step_base_commit, candidate_commit, candidate_tree_hash, review_id)`**; the commit created after PASS must have the same tree and parent, and any content change invalidates PASS. OCR is the independent reviewer (separate model / provider, no execution context) and replaces a verification subagent. After PASS, the main agent commits with `gac -y` (pushing is optional and never a condition for the next step). On FAIL, evidence returns to the executor, then a new snapshot and a new OCR review. After all steps, **mandatory final integration acceptance** validates Global Invariants and cumulative regression.
+
+## Programmatic gate (preferred)
+
+This skill ships `scripts/vsl.py` (Python 3 stdlib + git) — a state machine and evidence gate:
+
+```bash
+py scripts/vsl.py init --task-base HEAD --retry-budget 12
+py scripts/vsl.py freeze --step 1 --criteria <criteria.md> --type code --harness <external_harness> [--optional]
+py scripts/vsl.py snapshot --step 1        # temp-index tree -> candidate commit -> detached worktree
+py scripts/vsl.py review   --step 1        # OCR range review step_base..candidate_commit
+py scripts/vsl.py verify   --step 1 --pass --evidence <ev.md> --ocr-verified --criteria-passed \
+    --tests-passed --test-changes-reviewed --impact-reverified --coverage-ok --invariants-ok
+py scripts/vsl.py commit   --step 1        # gac -y, then verifies HEAD^{tree} and HEAD^
+py scripts/vsl.py skip --step <id> --reason ...      # optional steps only
+py scripts/vsl.py block --step <id> --reason ...
+py scripts/vsl.py finalize-ocr && py scripts/vsl.py finalize --evidence <ev.md> \
+    --ocr-verified --invariants-ok --regression-ok --requirement-checked --isolation-checked
+py scripts/vsl.py status [--json]          # persistent ledger + Git reconciliation + next action
+py scripts/vsl.py recover --step <id> --soft-reset   # after tree/parent mismatch (never push first)
+```
+
+When Python is available, **use this CLI for every state transition**; do not hand-edit `.git/vsl/state.json`. The CLI enforces ordering, snapshot binding, coverage/verification flags, tree/parent equality, retry budget, and persistence. The model does judgment (requirements, code, reviewing findings); the CLI does discipline. If Python is unavailable, follow the manual protocol below with the same rules and record the same fields.
 
 ## Iron Rules
 
-1. **One loop per step, business-isolated**: Every step must pass Execute → Snapshot → OCR Review → Adjudication → PASS before the next step. Steps must be business-isolated: each step is a coherent, independently deliverable slice; every step leaves the repository buildable and tests green on its own; skipping any one step must not cause errors in other steps (no step relies on a later step to compile, pass tests, or behave correctly). If a dependency is unavoidable, keep the change atomic inside one step and declare the dependency order explicitly.
-2. **Separation of responsibilities**:
-   - **Main agent**: breaks down work, confirms requirements, freezes criteria and test baseline, dispatches work, captures snapshots, runs OCR review, verifies OCR comments and acceptance criteria, adjudicates, maintains the ledger, and commits after PASS. Does not do the execution agent's work.
-   - **Execution agent**: implements or investigates only this step and returns the changes with self-verification evidence. Does not review its own work, commit, or push.
-   - **OCR review**: an independent model / provider reviews the diff of the frozen snapshot and outputs claims to be verified. It is not a subagent, but it is independent of the executor.
-3. **Requirements gate + frozen criteria first**: Before dispatch, restate the user's request (with verbatim quotes), build a traceability matrix (user requirement → step → checkable criterion), and confirm assumptions or ambiguities with the user. Freeze the acceptance criteria (record their text and hash) so they cannot drift. If the main agent misunderstands the requirement at the start, everything downstream can be rigorous yet wrong — the gate and the final check against the original wording exist to prevent that. Criteria changes require an explicit user change request and a recorded reason.
-4. **Evidence-based adjudication**: PASS / FAIL must rest on verifiable evidence (OCR comment verification results, command output, test results, diff, file:line, snapshot hashes). "I think it's fine" is not a PASS.
-5. **Independent context**: The execution subagent does not see the main agent's conversation history, so every brief must be self-contained (background, verbatim user requirement, scope, frozen criteria, paths, verification commands, previous failure evidence).
-6. **No progress without PASS**: After FAIL, do not proceed to the next step and do not lower the acceptance criteria on your own.
-7. **Review via OCR**: The review stage must invoke OCR (`open-code-review`, native `ocr review`; if native is unavailable, use `open-code-review-delegate` with user consent) on the frozen candidate snapshot. Every OCR comment is a claim to verify by reading code or reproducing; never treat it as a conclusion as-is, and never rely only on the executor's description.
-8. **Immutable candidate snapshot**: Before review, capture and record `base_commit`, `candidate_tree_hash`, and `review_id`. OCR reviews exactly that snapshot. The final committed Git tree must equal the reviewed tree (`git rev-parse HEAD^{tree}` == `candidate_tree_hash`); any content change after review invalidates the PASS and requires a new snapshot and a new OCR review with a new `review_id`.
-9. **Commit only after PASS; push is optional**: Only after Verdict = PASS does the main agent commit with `gac` (default `gac -y`). Pushing is not required and is never a condition for the next step; run `gac -y --push` only when the user explicitly asks to push. A failed commit does not close the step.
-10. **No-code-change steps must not deadlock**: A step that produces no workspace changes (investigation, analysis, decision, review-only) skips OCR workspace review and gac commit as N/A and is verified by checking its deliverable and evidence; record `no-code-change`. A code-change step that ends with no diff is a FAIL, not a no-code-change step.
-11. **Frozen test baseline and independent acceptance**: Before execution, freeze the test baseline (run the relevant existing tests at `base_commit`, record commands, results, and counts) and prepare acceptance tests in a location the execution agent cannot modify (outside the workspace or read-only), recording their hashes. The main agent runs these independent acceptance tests itself. Any modification to test files, test config, or test fixtures by the execution agent must be reviewed separately (no weakened, skipped, or deleted assertions; run baseline tests from `base_commit` against the candidate where feasible).
-12. **Mandatory final integration acceptance**: After all steps PASS, a final integration acceptance is mandatory: check Global Invariants defined in Step 0, run cumulative regression across all steps, re-run OCR range review of the whole branch, and verify the result against the original user request verbatim. When a later step touches functionality already accepted by an earlier step, the affected steps must be identified and re-verified before the later step can close.
+1. **One loop per step, business-isolated**: Every step passes Execute → Snapshot → OCR Review → Adjudication → PASS before the next. Steps are coherent, independently deliverable slices; each leaves the repo buildable and tests green on its own; skipping an optional step must not break other steps (no step relies on a later step to compile/pass tests/behave). Unavoidable dependencies stay atomic in one step with explicit order. Optional steps may end as `SKIPPED` (legal terminal state) with a reason.
+2. **Separation of responsibilities**: Main agent plans, confirms requirements, freezes criteria/baseline, dispatches, snapshots, runs OCR, verifies, adjudicates, keeps the ledger, and commits. Execution agent implements only — never self-reviews, commits, or pushes. OCR is an independent reviewer (not a subagent) whose output is claims to verify.
+3. **Requirements gate + frozen criteria**: Before dispatch, restate the user request verbatim, build a requirement → step → criterion traceability matrix, confirm assumptions/ambiguities with the user, and freeze acceptance criteria (text + hash). If the main agent misunderstands at the start, downstream rigor produces a complete but wrong result — this gate and the final verbatim check prevent it. Criteria changes need an explicit user change + recorded reason.
+4. **Evidence-based adjudication**: PASS/FAIL rests on verifiable evidence (OCR comment verification, command/test output, diff, file:line, snapshot hashes). "Looks fine" is not PASS.
+5. **Independent context**: Execution subagents do not see the main conversation; briefs must be self-contained.
+6. **No progress without PASS; bounded retries**: FAIL blocks the next step. Use a **task-level retry budget** (default 12 snapshot rounds; configurable) covering per-step rounds and the final integration fix loop. Exhaustion → `BLOCKED` report to the user; never loosen criteria to escape.
+7. **Review via OCR**: Review must run OCR (`open-code-review`, native `ocr review`; with user consent switch to `open-code-review-delegate` if native provider unavailable) on the frozen candidate commit range. Verify every comment by code reading or minimal safe reproduction. Never skip OCR silently. **Coverage gate**: every reviewable file must be reviewed or manually reviewed (skipped files affecting acceptance require manual diff review recorded as reviewed); uncovered files mean **BLOCKED / no PASS**.
+8. **True immutable candidate snapshot**: Record `step_base_commit`, build `candidate_tree_hash` with a temporary index, create a **candidate commit object** (`git commit-tree`, no branch move), and check it out in a **detached worktree**. OCR reviews `step_base_commit..candidate_commit` (range mode, immutable Git objects — not workspace mode, avoiding ABA races and file-set mismatches). Acceptance tests run in the candidate worktree. Bind `review_id` (OCR report id or generated) to `(step_base_commit, candidate_commit, candidate_tree_hash, report sha256)`. Any content change after PASS invalidates it; re-snapshot and re-review with a new `review_id`.
+9. **Commit after PASS; push is optional**: Only after PASS does the main agent commit with `gac -y` (never `gac -y --push`). Verify `git rev-parse HEAD^{tree}` == `candidate_tree_hash` and `git rev-parse HEAD^` == `step_base_commit`. Only then is the step closed. Push only if the user explicitly asked, and only with a separate `git push` after verification. A failed commit or tree/parent mismatch does not close the step.
+10. **No-code-change steps must not deadlock**: Steps that produce no workspace changes (investigation, analysis, decision) are declared `no-code` in Step 0; skip snapshot/OCR/commit as N/A, verify the deliverable/evidence directly, record `no-code-change`, close normally. A code step with an empty diff is FAIL.
+11. **Frozen test baseline and independent acceptance**: Freeze the test baseline at `step_base_commit` (record commands/results) and place acceptance harnesses outside the workspace (record paths/hashes; the executor must not modify them). The main agent runs harnesses against the **candidate worktree**, and runs baseline tests **extracted from `step_base_commit` against the candidate implementation** (not in an old checkout) to prove no regression. Any test/config/fixture change is reviewed separately; skipped/weakened/deleted assertions → FAIL. Record the **verification isolation level (L0–L3)** — same-agent role switch, identical permissions, restricted write, or sandboxed read-only — and do not treat these as equally reliable; L0/L1 results are attested, not enforced.
+12. **Mandatory final integration acceptance**: After all steps PASS/SKIPPED, run final acceptance: check Global Invariants, run cumulative regression, run OCR range review `task_base_commit..HEAD`, re-verify steps affected by later changes, and check against the user's verbatim request. When a later step touches shared code/interfaces/tests of accepted steps, identify and re-verify affected steps before closing it. Final fixes consume the same task retry budget; when exhausted → BLOCKED.
+13. **Persistent ledger & resume**: Keep state in `.git/vsl/state.json` (written by `vsl`, never committed). On resume, reconcile with Git (`vsl status`): compare HEAD, workspace tree, and recorded hashes; trust reconstructed Git state over stale notes. `task_base_commit` (whole task) and `step_base_commit` (per step) are distinct and must never be overwritten by a re-snapshot.
 
-## Execution Form Adaptation: Probe Capabilities, Then Choose an Execution Form
+## Execution Form Adaptation & Verification Isolation
 
-Before starting, do a **capability probe** (record the conclusion in the plan): Can the current framework spawn a subagent with an independent context to act as the execution agent? Can tool permissions be restricted? How are results returned (sync / async wait / file / notification)? Can the main agent run commands and tests outside the workspace (for independent acceptance tests)?
+Probe: Can the framework spawn an independent-context execution subagent with write/exec tools? How are results returned? Can the main agent run commands/tests outside the workspace? Is `ocr` CLI + provider available (native/delegate)? Is `gac` available? (Remote only needed if the user asks to push.)
 
-Also probe the review and commit tools:
-
-- **OCR**: If `ocr --version` works and a provider is configured (e.g. `~/.opencodereview/config.json` / `ocr config`) → use the native `open-code-review` skill (`ocr review`). If the `ocr` CLI is missing, ask the user for consent to install `npm i -g @alibaba-group/open-code-review`, or stop and report a blocker. If the native LLM connection fails, switch to the `open-code-review-delegate` skill with user consent (uses the host model, still requires the `ocr` CLI). Never silently skip OCR review.
-- **gac**: `gac --version` and `gac config` work. `gac -y` is an unattended pipeline specified by the user, so non-interactive commits are allowed. A remote/upstream is only needed if the user asks to push.
-- **Review needs no subagent**: OCR fills the independent reviewer role; the main agent runs it directly and verifies results. No "verifier agent" is dispatched.
-
-Choose the execution form based on how the execution agent gets an independent context:
-
-| Form | Criteria | Approach |
+| Form | Criteria | Execution approach |
 |---|---|---|
-| **A. Execution subagent** | Can spawn an independent-context subagent with write + command tools | Dispatch execution subagent → main agent snapshots & runs OCR review and verifies/adjudicates → after PASS, gac commit (push only if user asked) |
-| **B. Independent session / one-shot call** | No role-based subagent, but the framework can open a clean context (new session, headless, separate process) | Use an independent session as the execution agent; main agent snapshots, runs OCR review, verifies/adjudicates, and runs gac |
-| **C. Single-agent execution** | Neither subagents nor independent contexts available | Main agent executes the step itself (note "single-agent execution"), then switches to reviewer perspective: snapshot, run OCR, verify every comment, re-run verification in person → after PASS, gac commit |
+| **A. Execution subagent** | Independent-context subagent with write+exec tools | Dispatch executor → main agent snapshots, OCR-reviews, verifies, adjudicates → `gac -y` commit |
+| **B. Independent session / one-shot** | Clean context available, not role-scoped | Independent session as executor; main agent snapshots/OCR/verifies/commits |
+| **C. Single-agent execution** | Neither available | Main agent executes, then switches to reviewer perspective: snapshot, OCR, verify, self-adjudicate; note reduced independence |
 
-Common framework mapping (examples only; tool names change across versions — rely on what is actually available):
+Verification isolation levels (record in ledger and final report; lower levels are weaker evidence):
 
-| Framework | Execution agent | OCR review / adjudication | Commit | Notes |
-|---|---|---|---|---|
-| pi | `acp_delegate`: `worker` (use `researcher` for investigation) | Main agent snapshots, runs `ocr`, and verifies | Main agent runs `gac -y` | Fetch async results with `acp_delegate_wait`; failed runs support `resumeFrom` |
-| Claude Code | Execution subagent (Task / Agent tool, or a custom executor in `.claude/agents`) | Main agent snapshots, runs `ocr`, and verifies | Main agent runs `gac -y` | Without an execution subagent, use an independent session or main-agent execution |
-| Codex | Use a subagent tool if available; otherwise an independent session / one-shot call | Main agent snapshots, runs `ocr`, and verifies | Main agent runs `gac -y` | Check `codex --help` for exact commands |
-| Others | Use a write-capable subagent if available, otherwise an independent session or main-agent execution | Main agent snapshots, runs `ocr`, and verifies | Main agent runs `gac -y` | None available → Form C |
+| Level | Acceptance environment | Meaning |
+|---|---|---|
+| **L0** | Same agent, role switch only | Self-attested (Form C); credibility limited — suitable only for low-risk tasks |
+| **L1** | Independent context, shared filesystem permissions | Independent judgment, but harness/files could be modified by the executor; verify hashes |
+| **L2** | Independent context, restricted write permissions | Executor cannot alter harness/verification paths |
+| **L3** | Sandboxed execution, isolated read-only acceptance environment | Strongest isolation; run harness/verification from a separate sandbox or read-only mount |
 
-When subagents are supported, **forbid** the execution agent from running OCR / approving its own work or editing the frozen acceptance harness; **forbid** the main agent from skipping OCR and approving based on the executor's description.
-A failure notification (subagent error, timeout, cancellation) is not completion: read its output first, then decide whether to recover, re-dispatch, or report a blocker.
-See [references/framework-adapters.md](references/framework-adapters.md) for detailed per-framework adaptation and the probe checklist.
+Framework mapping (examples; rely on actual available tools):
+
+| Framework | Execution agent | Snapshot / OCR / commit | Notes |
+|---|---|---|---|
+| pi | `acp_delegate`: `worker` (investigation: `researcher`) | Main agent: `vsl` or manual snapshot + `ocr` + `gac -y` | Wait with `acp_delegate_wait`; failed runs can `resumeFrom` |
+| Claude Code | Execution subagent (Task/Agent or `.claude/agents`) | Main agent: snapshot + `ocr` + `gac -y` | No subagent → session or single-agent |
+| Codex | Subagent if available; else independent session / one-shot | Main agent: snapshot + `ocr` + `gac -y` | Check `codex --help` |
+| Others | Write-capable subagent; else session; else self | Main agent: snapshot + `ocr` + `gac -y` | Else Form C (L0) |
+
+When subagents exist, forbid the executor from running OCR / self-approving or touching the frozen harness. A failure notification is not completion: read output, then recover/re-dispatch/report. See [references/framework-adapters.md](references/framework-adapters.md).
 
 ## Workflow
 
-### Step 0 — Main agent: probe + requirements gate + freeze + business-isolated breakdown
+### Step 0 — Probe + Requirements gate + Freeze + Business-isolated breakdown
 
-- **Capability probe**: determine execution form (A / B / C), OCR mode (native / delegate), gac availability; optionally check git remote only if the user asked to push.
-- **Requirements gate**: restate the goal, assumptions, and out-of-scope items; build a traceability matrix from the user's verbatim requirements to steps and acceptance criteria. If anything is ambiguous or inferred, ask the user and confirm before dispatching. Record the original user request verbatim for later review backgrounds and final acceptance.
-- **Workspace preflight**: `git status --short` must be clean (or existing unrelated changes committed/stashed or handed to the user); record `base_commit = git rev-parse HEAD`, current branch, and the base ref for the final integration range review.
-- **Define Global Invariants** (checked at every step where relevant and at final acceptance): e.g. build/typecheck passes, existing test suite stays green, public API compatibility preserved, no secrets or generated artifacts committed, no edits to out-of-scope files. Record them in the plan and ledger.
-- **Freeze acceptance criteria and test baseline**: write each step's acceptance criteria in a separate frozen section; record their hash and never edit them silently. Run the relevant existing tests at `base_commit` and record the commands, exit codes, and counts as the test baseline.
-- **Prepare independent acceptance tests**: place test scripts / fixtures in a location outside the repository (or a read-only directory) that the execution agent cannot modify; record their file paths and hashes. These are what the main agent runs in Step 2 — not tests the executor can rewrite.
-- **Business-isolated breakdown**: split the goal into ordered steps where each step is one coherent business capability and is independently deliverable/skippable:
-  - Every step must leave the repo buildable and tests green on its own (no "will be fixed in the next step").
-  - No step may rely on a later step for correctness: optional steps (docs, extra behavior) must not be required by other steps; if an interface change and its callers are needed, put them in the same step atomically.
-  - Do not mix unrelated business domains in one step; keep each step's allowed files tightly scoped.
-  - Record any genuine dependency between steps explicitly in the dependency column; dependent steps are verified as a group and must still leave the repo green after each individual step.
-  - For each step define: goal, scope (allowed / forbidden), out-of-scope list, frozen acceptance criteria, verification commands, code-change or no-code-change type.
-  - Single-step tasks still go through one complete loop including final integration acceptance.
-- **Create the ledger** (template in [references/briefs.md](references/briefs.md)); include frozen criteria hash, test baseline, Global Invariants, and per-step snapshot fields.
-- **Completion criteria**: requirements confirmed (or assumptions explicitly accepted by the user); criteria, test baseline, Global Invariants, and independent harness frozen; every step business-isolated with executable criteria; dependencies explicit.
+- **Probe**: execution form (A/B/C), verification isolation level (L0–L3), OCR mode (native/delegate), gac availability, Python availability for `vsl`.
+- **Requirements gate**: restate goal, assumptions, out-of-scope; build verbatim requirement → step → criterion matrix; confirm ambiguities/inferences with the user; keep verbatim request for review backgrounds and final acceptance.
+- **Workspace preflight**: clean tree; record `task_base_commit = git rev-parse HEAD` (never overwritten); current branch. `step_base_commit` is recorded when each step is frozen.
+- **Global Invariants**: e.g. build/typecheck passes, full test suite green, public API compatibility, no secrets/artifacts, no out-of-scope edits. Store in plan/ledger.
+- **Freeze acceptance criteria + test baseline**: criteria text + hash; run relevant tests at `task_base_commit` and record command/exit code/counts. Store baseline test copies/hashes for extraction later.
+- **Independent acceptance harness**: place scripts/fixtures outside the repo or in a read-only/sandbox location (aim for L2/L3); record paths + hashes. The main agent — not the executor — runs them.
+- **Business-isolated breakdown**: coherent business slices; each step leaves repo buildable/tests green alone; optional steps independent; interface+callers atomic in one step; don't mix unrelated domains; explicit dependency column if unavoidable; mark each step `code` / `no-code` and `optional`; one-step tasks still get final integration acceptance.
+- **Persistent ledger**: `vsl init` or write `.git/vsl/state.json` with the fields in [references/briefs.md](references/briefs.md) (criteria hash, baseline, invariants, harness hashes, task retry budget).
+- **Completion criteria**: requirements confirmed (or assumptions explicitly accepted); criteria/baseline/invariants/harness frozen; every step isolated with executable criteria; retry budget set; ledger persisted.
 
 ### Step 1 — Main agent → Execution agent
 
-- Write a self-contained execution brief (full template in [references/briefs.md](references/briefs.md)): background, verbatim user requirement, step goal, scope, frozen acceptance criteria (by reference), verification commands, relevant paths, and test-change rules; on retries include the previous review's blocking evidence.
-- Dispatch to the execution agent according to the chosen form (Form A: execution subagent; Form B: independent session; Form C: main agent enters execution phase).
-- After dispatch, wait for and read the result file / output before continuing; in async frameworks never proceed on "it should be done by now".
-- The executor must return: list of changes (file:line), real verification commands and output, remaining risks, and an explicit list of any test / test-config / fixture files it modified (must be justified and in scope). The execution agent **does not commit, push, or run OCR review**; changes stay in the workspace.
-- **Completion criteria**: executor returned and result was read; the main agent confirms the brief was delivered, not the verdict.
+- Write a self-contained brief ([references/briefs.md](references/briefs.md)): background, verbatim user request, step goal, scope, frozen criteria (by reference), verification commands, test-change rules; retries include blocking evidence.
+- Dispatch per chosen form; wait for and read result before continuing.
+- Executor returns: change list (file:line), verification commands/output, risks, explicit list of test/config/fixture files changed. Executor does **not** commit, push, run OCR, or edit the frozen harness. For `no-code` steps, deliver conclusions + evidence only.
+- **Completion criteria**: result read; brief delivery confirmed (not the verdict).
 
-### Step 2 — Main agent: snapshot + OCR review + verification & adjudication
+### Step 2 — Main agent: Immutable snapshot + OCR review + verification & adjudication
 
-The main agent performs this itself (never delegates review to the executor).
-
-- **2a. Immutable candidate snapshot**: immediately after execution, freeze the candidate and record:
+- **2a. Snapshot (code steps)**:
   ```bash
-  BASE_COMMIT=$(git rev-parse HEAD)
+  STEP_BASE=$(git rev-parse HEAD)          # step_base_commit; keep unchanged for this step
   IDX=$(mktemp)
   GIT_INDEX_FILE="$IDX" git read-tree HEAD
   GIT_INDEX_FILE="$IDX" git add -A
   CANDIDATE_TREE_HASH=$(GIT_INDEX_FILE="$IDX" git write-tree)
   rm -f "$IDX"
+  CANDIDATE_COMMIT=$(git commit-tree "$CANDIDATE_TREE_HASH" -p "$STEP_BASE" -m "vsl candidate: step N")
+  git worktree add --detach <dir-outside-or-under-.git/vsl> "$CANDIDATE_COMMIT"
   ```
-  The temporary index captures tracked changes and untracked (non-ignored) files without touching the real index. Generate a `review_id` (use OCR's session/review id if the report provides one, otherwise a fresh unique id) and bind it to `(base_commit, candidate_tree_hash, report path, report hash)`.
-  - **No-code-change step** (declared in Step 0): if `git status --porcelain` is empty and the step is genuinely deliverable-only (investigation, analysis, decision), skip OCR and commit as N/A, verify the deliverable/evidence directly, record `no-code-change` in the ledger, and continue at Step 3.
-  - **Code-change step with empty diff** → FAIL (executor delivered nothing); never treat it as `no-code-change`.
-- **2b. OCR review (required for code-change steps)**: follow the `open-code-review` skill to review the frozen workspace changes (workspace mode, no `--from` / `--commit`):
-  - Business context = verbatim user request + step goal + frozen acceptance criteria; pass via `--background` / `--background-file`;
-  - Default command: `ocr review --audience agent --analysis --format json --output <temp file> --background "<context>"`. For large diffs or long output, you must write to `--output` and **read it in full**; never truncate with `head` / `tail`;
-  - If the native provider is unavailable or the LLM connection fails, follow the `open-code-review-delegate` skill with user consent;
-  - Record `mode`, `reviewable_files`, each file's reviewed / skipped status (with reason), coverage rate, original report path, and the `review_id`.
-  - After OCR finishes, re-compute the candidate tree hash. If the workspace changed during review (hash differs), the review is invalid: freeze a new snapshot and re-run OCR with a new `review_id`.
-- **2c. Verify OCR comments**: Every OCR comment is a claim to verify — check each against the code / a minimal safe reproduction (Critical / High / Medium always checked). Only verified issues count as blocking (blocking = verified issue affecting acceptance criteria, a Global Invariant, or a clear defect); discard false positives with counter-evidence; unverified comments must not be treated as conclusions.
-- **2d. Acceptance, test-baseline, and impact verification**:
-  - Check each frozen acceptance criterion and give PASS / FAIL + evidence; **run the verification commands yourself** (not the executor's transcription).
-  - **Run independent acceptance tests** from the frozen harness location outside the repo (verify harness hashes unchanged) against the candidate; run the frozen baseline tests from `base_commit` as well (using a clean temporary checkout of `base_commit` or stored baseline test copies) to catch weakened or deleted assertions.
-  - **Review test changes separately**: list every diff to test files / config / fixtures; review that diff on its own (no skipped tests, no removed or softened assertions, no weakened tolerances); if any test change is out of scope or weakens verification → FAIL.
-  - Check out-of-scope edits, missed requirements, regressions, and Business Isolation (the step is independently valid; earlier accepted steps are not broken). If the step touches shared code, interfaces, or tests used by earlier PASS steps, identify affected steps and **re-run their independent acceptance verification now**; record the results.
-- **2e. Adjudication record**: output per [references/briefs.md](references/briefs.md): `Verdict: PASS` or `FAIL` (FAIL if any frozen criterion fails, any verified blocking issue exists, independent/baseline tests fail, test changes are improper, or Global Invariants break). Must include snapshot fields (`base_commit`, `candidate_tree_hash`, `review_id`), OCR summary, per-criterion evidence, test-baseline/harness results, test-change review, impacted-step re-verification, commands and real output, blocking issues with file:line and reproduction.
-- Do not modify repository files during review (OCR only writes session records / report files).
-- **Completion criteria**: adjudication record with explicit Verdict, snapshot binding, OCR summary (or `no-code-change` note), test evidence, and ledger entry.
+  - `vsl snapshot` does this and records everything. Never move the branch or real index here.
+  - `no-code` step: verify deliverable/evidence directly, record `no-code-change` (via `vsl`), skip OCR/commit, go to Step 3 close.
+  - Code step with empty diff vs `STEP_BASE` → FAIL.
+- **2b. OCR range review** (immutable objects; not workspace mode):
+  ```bash
+  ocr review --audience agent --analysis --format json \
+    --from "$STEP_BASE" --to "$CANDIDATE_COMMIT" \
+    --output <report file> --background "<verbatim request + step goal + frozen criteria>"
+  ```
+  - Read the full report (never truncate with `head`/`tail`). If native provider fails, switch to `open-code-review-delegate` with user consent. Record `mode`, `reviewable_files`, reviewed/skipped with reasons, coverage, report path/sha256, `review_id` (OCR id or generated `vsl-...`).
+  - **Coverage gate**: all reviewable files reviewed, or skipped files manually reviewed with recorded evidence; otherwise **BLOCKED**, never PASS.
+  - Because review is on Git objects, workspace changes cannot alter what was reviewed; still, before commit the workspace tree must match `CANDIDATE_TREE_HASH` or PASS is invalidated.
+- **2c. Verify OCR comments**: each comment is a claim — verify against code / minimal safe reproduction (Critical/High/Medium always). Confirmed issues affecting criteria, invariants, or clear defects → blocking. False positives → discard with counter-evidence.
+- **2d. Acceptance, baseline & impact verification** (run against candidate worktree):
+  - Check frozen criteria one by one with evidence; run verification commands yourself.
+  - Run independent harness against the candidate worktree (verify harness hashes unchanged).
+  - Run baseline tests from `STEP_BASE` **against the candidate implementation** (e.g. `git archive STEP_BASE -- tests/ ... | tar -x -C <candidate worktree overlay>` and run); never rely on an old checkout alone.
+  - Review test/config/fixture changes separately: no skipped/weakens/deleted assertions; out-of-scope or weakened test changes → FAIL.
+  - Check out-of-scope edits, missed requirements, regressions, business isolation; if shared code/interfaces/tests changed, identify affected earlier steps and re-run their independent acceptance checks; record results.
+- **2e. Adjudication**: record per [references/briefs.md](references/briefs.md): `Verdict: PASS|FAIL`, snapshot binding (`step_base_commit`, `candidate_commit`, `candidate_tree_hash`, `review_id`, report sha), criteria evidence, test/harness/baseline results, test-change review, impacted-step re-verification, OCR summary, blocking issues with file:line + reproduction. Enter in persistent ledger (`vsl verify`).
 
-### Step 3 — Main agent: adjudicate, gac commit, and loop
+### Step 3 — Adjudicate, gac commit, and loop
 
-- **Verdict = FAIL** (or PASS invalidated by content change): Do not proceed and do not commit. Attach blocking items from the adjudication record verbatim to the next execution brief and return to Step 1; after the fix, take a new snapshot and run OCR review again with a new `review_id`.
-- **Verdict = PASS**: Review is complete for that snapshot → the **main agent** commits the reviewed changes with `gac`:
-  - First check `git status --short` and the candidate tree hash: the workspace must still equal the reviewed snapshot; if anything changed, the PASS is void — go back to Step 2 (new snapshot + new OCR review);
-  - Default command: `gac -y` (scripted parsing: `gac -y --json`; preview only: `gac --dry-run`). **Pushing is not required**; run `gac -y --push` only if the user explicitly requested a push;
-  - Never use `--force` to bypass merge / rebase protection, never use `--no-verify` to skip git hooks (unless the user explicitly agrees);
-  - **Verify tree equality**: `git rev-parse HEAD^{tree}` must equal `candidate_tree_hash` (and for a single commit `git rev-parse HEAD^` equals `base_commit`). If they differ — e.g. a commit hook rewrote or added files — the PASS is invalid: do not treat the step as reviewed; freeze a new snapshot, run OCR review again, and re-adjudicate before committing (amend or follow-up commit as appropriate);
-  - Record commit hash, tree hash, branch, and the re-verified impacted steps in the ledger;
-  - If the user asked to push, verify push success (`git status -sb`, `git log -1 --oneline`) and record it; otherwise do not push and do not wait on a remote;
-  - **Commit failure**: the step is not closed; handle per [references/edge-cases.md](references/edge-cases.md) and retry / report blocker;
-  - **No-code-change step**: no snapshot/OCR/commit; record its verified deliverable evidence and close it.
-- **Retry limit**: Suggest at most 3 rounds per step (execute → snapshot + OCR review & adjudication counts as one round). If still not PASS at the limit → stop and report to the user: blocking points, approaches tried, rounds, snapshot/review evidence; never silently change criteria or skip.
-- **Completion criteria**: Current step PASS, reviewed Git tree committed and hash-verified (or `no-code-change` with deliverable verified), evidence in ledger; or loop stopped at retry limit with blocker reported.
+- **FAIL / invalidated**: no commit/push; attach blocking items verbatim to next execution brief → Step 1; after fix: new snapshot, new `review_id`, re-run OCR.
+- **PASS**: main agent commits the reviewed snapshot:
+  1. Confirm workspace tree hash == `candidate_tree_hash` and `HEAD == step_base_commit`; if not, PASS is void → new snapshot/review.
+  2. `gac -y` (never `gac -y --push`; preview `--dry-run`; scripted `-y --json`). Never `--force`/`--no-verify` without explicit user consent.
+  3. Verify `git rev-parse HEAD^{tree}` == `candidate_tree_hash` **and** `git rev-parse HEAD^` == `step_base_commit`.
+  4. **On mismatch** (e.g. commit hook modified files): mark `needs_recovery`; **the bad commit must not be pushed**; keep original `step_base_commit`; review the full range `step_base_commit..HEAD` or `vsl recover --step <id> --soft-reset` then re-snapshot/re-review; do not proceed or deliver until verified. `vsl` refuses to mark committed on mismatch.
+  5. Only after tree/parent verification: close step, record commit/tree/affected-step re-verification in ledger. If the user explicitly requested pushing, run `git push` only now and verify.
+- **Optional step skipped**: `vsl skip` (or record `SKIPPED` + reason) — legal terminal state; ensure remaining steps still build/test.
+- **Retry budget**: counts total snapshot rounds across all steps and final-loop fixes; exhaustion → `BLOCKED`, report structured blocker (blocking points, attempts, rounds, snapshot/review evidence, user decision needed). 3 rounds/step suggested within the task budget.
+- **Persistent ledger**: update via `vsl`; on resume run `vsl status` to reconcile HEAD/workspace/hashes and follow the reported next action.
 
-### Step 4 — Mandatory final integration acceptance (after all steps PASS)
+### Step 4 — Mandatory final integration acceptance
 
-Final integration acceptance is **mandatory**, even for single-step tasks.
-
-- **Re-read the original user request verbatim** and check the final state against it (not just against derived criteria); flag any mismatch or assumption.
-- **Global Invariants**: run every invariant defined in Step 0 at the final state (build/typecheck, full test suite, API compatibility, scope/secrets hygiene, etc.).
-- **Cumulative regression**: run the frozen independent acceptance harness plus the frozen baseline test suite against the accumulated final state; re-verify all steps' acceptance checks (or at minimum every step affected by later changes, with the full set required here). Record results per step.
-- **OCR range review of the whole branch**: run OCR on the committed range `base_commit..HEAD` (`ocr review --audience agent --analysis --format json --from <base_commit> --to HEAD --output <temp file> --background "<original requirement + overall context>"`), read in full, verify every comment; record snapshot metadata (`base_commit`, tree hash of HEAD, `review_id`).
-- **Business isolation check**: confirm no step's deliverable depends on a later step for correctness; if skipped/optional steps were omitted, the remaining functionality still works.
-- If anything fails: fix via the loop (execution → new snapshot → OCR review → adjudication → gac commit), then re-run final integration acceptance until fully PASS. Do not skip or weaken it.
-- Verify final state: working tree clean, every step's commit hash / tree hash in the ledger, all test and OCR artifacts recorded; if the user asked to push, confirm pushed state. No push is required otherwise.
-- Summary output: PASS evidence per step, OCR review summaries and original report paths, commit hashes / branch, Global Invariant results, cumulative regression results, requirement traceability check, changed files, open risks / non-blocking suggestions.
-- Verify every dispatched subagent task has a conclusion; failed delegations must be recovered / re-dispatched or reported.
-- **Completion criteria**: All steps PASS; final integration acceptance PASS with Global Invariants and cumulative regression evidence; requirement traceability verified; working tree clean; ledger complete; no dangling tasks.
+- Required after all steps are `PASS` or `SKIPPED` (single-step tasks included).
+- **Verbatim requirement check**: re-read the user's original request and verify the final state, not only derived criteria.
+- **Global Invariants**: run all defined checks on the final state.
+- **Cumulative regression**: run the frozen independent harness + baseline tests against the final HEAD; re-verify every step's acceptance checks (at minimum all affected steps, full set here); record per-step results.
+- **OCR range review**: `ocr review --audience agent --analysis --format json --from <task_base_commit> --to HEAD --output <report> --background "<verbatim request + overall context>"`, full read, verify comments, record `review_id`/report sha/tree.
+- **Isolation check**: steps don't depend on later steps; skipped optional steps leave the system working.
+- **On failure**: fix via the loop (execute → new snapshot → OCR review → verify → commit), consuming the task retry budget; re-run final acceptance until fully PASS. Never skip/weaken it.
+- Verify final state: clean worktree, every step commit/tree hash in ledger, test/OCR artifacts recorded; push state only checked if user asked to push. Summarize PASS evidence, OCR paths, commit hashes, invariant/regression results, requirement check, changed files, open risks. Confirm every delegated subagent has a conclusion.
+- **Completion criteria**: full PASS, final acceptance evidence recorded (`vsl finalize`), clean tree, complete ledger.
 
 ## Writing Acceptance Criteria
 
 - **Checkable**: objectively judgeable via commands, tests, file content, or diff.
-- **Exhaustive**: covers every requirement of the step; no "take a quick look".
-- **Traceable**: each criterion cites the user requirement it comes from (part of the traceability matrix).
-- Bad vs good examples:
-  - Bad: `The endpoint works` → Good: `POST /users returns 201 with id; duplicate email returns 409; pytest tests/api/test_users.py all green`
-  - Bad: `Clean up the code` → Good: `Delete all files under src/legacy/; no legacy_query references in the repo; pytest all green`
+- **Exhaustive**: covers everything in the step, no "quick look".
+- **Traceable**: cite the user requirement it derives from.
+- Bad: `The endpoint works` → Good: `POST /users returns 201 with id; duplicate email returns 409; pytest tests/api/test_users.py all green`.
 
-## Main Agent Pre-Release Checklist
+## Pre-Release Checklist (Main Agent)
 
-Check every item before moving a step to the next:
-
-- [ ] Execution result was read (not "it should be done")
-- [ ] Acceptance criteria and test baseline were frozen before execution; no silent criteria edits
-- [ ] Step is business-isolated: repo builds and tests pass on its own; skipping this step would not break other steps
-- [ ] Immutable snapshot captured: `base_commit`, `candidate_tree_hash`, `review_id`, bound to the OCR report (or explicit `no-code-change` record)
-- [ ] OCR review was run on the frozen snapshot (not executor self-review); report has mode, coverage, original report path; workspace hash unchanged after review
-- [ ] OCR comments were verified one by one; false positives have counter-evidence; all blocking items closed
-- [ ] Acceptance criteria checked one by one with evidence; verification commands run in person
-- [ ] Independent acceptance tests (from frozen harness outside repo) and frozen baseline tests passed; test changes reviewed separately
-- [ ] Affected earlier steps re-verified if this step touched shared code / interfaces / tests
-- [ ] Verdict is `PASS`; no FAIL treated as PASS
-- [ ] After PASS, main agent committed with `gac`; committed tree hash equals `candidate_tree_hash`; commit hash / tree hash recorded in ledger (push only if user asked)
-- [ ] Only when all of the above hold may the next step begin
+- [ ] Execution result read; brief delivered
+- [ ] Criteria/baseline frozen before execution; no silent edits
+- [ ] Step business-isolated: repo builds/tests green alone; optional skip safe
+- [ ] Immutable snapshot recorded: `step_base_commit`, `candidate_commit`, `candidate_tree_hash`, `review_id` (or explicit `no-code-change`)
+- [ ] OCR range review ran on `step_base..candidate_commit`; coverage complete or manually reviewed (else BLOCKED)
+- [ ] OCR comments verified one by one; false positives have counter-evidence; blocking items closed
+- [ ] Criteria checked with evidence; verification commands run in person
+- [ ] Independent harness run in candidate worktree; baseline tests from `step_base` run against candidate; test changes reviewed separately; isolation level recorded (L0–L3)
+- [ ] Affected earlier steps re-verified if shared code/interfaces/tests changed
+- [ ] Verdict PASS; FAIL not treated as PASS
+- [ ] `gac -y` commit done; `HEAD^{tree}` == `candidate_tree_hash` and `HEAD^` == `step_base_commit`; hashes in ledger (push only if user asked, via `git push` after verification)
+- [ ] Task retry budget within limit; ledger (`.git/vsl/state.json`) persisted
+- [ ] Only then start the next step
 
 ## Anti-Patterns
 
 | Anti-pattern | Consequence | Correct approach |
 |---|---|---|
-| Steps coupled so omitting one breaks others / build | Partial delivery is broken; steps cannot be skipped | Business-isolated steps; each leaves repo green; optional steps not required by others |
-| Main agent writes code and verifies it itself | Self-confirmation bias | Dispatch execution agent, then snapshot + OCR review |
-| Letting the execution agent run OCR / "verify as well" | Self-confirmation bias, review bypassed | Main agent runs OCR and verifies |
-| Skipping OCR review and relying on executor's description + verbal checks | Review becomes a rubber stamp | Main agent must run OCR review and verify comments |
-| Treating OCR comments as conclusions without verification | False positives cause wasted loops or missed defects | Check each comment against code / reproduction; give counter-evidence for false positives |
-| Truncating OCR output with `head` / `tail` | Early comments are lost | Write with `--output` and read in full |
-| Reviewing a moving workspace / no snapshot / no tree-hash check | Committed code differs from reviewed code | Freeze snapshot, bind `base_commit` + `candidate_tree_hash` + `review_id`; verify `HEAD^{tree}` matches |
-| Editing after PASS without invalidating it | Unreviewed content slips in | Any content change voids PASS; new snapshot + new OCR review |
-| Requiring git push before the next step | Blocks progress on remote/network; violates user intent | Commit with `gac -y`; push only when user asks |
-| Deadlocking on investigation / no-code-change steps | No diff to review or commit | Explicit `no-code-change` path; verify deliverable, skip OCR/commit as N/A |
-| Skipping requirements confirmation / relying only on derived criteria | Rigorous process produces the wrong result | Requirements gate + traceability matrix + final check against verbatim request |
-| Silently editing acceptance criteria or tests to pass | Fake pass | Frozen criteria/baseline hashes; test changes reviewed separately; only user-requested criterion changes |
-| Executor modifies tests or runs only its own tests | Weakened verification | Main agent runs independent acceptance harness + baseline tests from frozen copies |
-| Omitting final integration acceptance or skipping regression of affected steps | Cross-step breakage, missed requirements | Mandatory final acceptance with Global Invariants + cumulative regression; re-verify impacted steps |
-| Only reading OCR without running acceptance commands | Missing acceptance evidence | Run verification in person and paste real output |
-| Moving on / merging steps before PASS | Errors accumulate and are hard to locate | One loop per step |
-| Acceptance criteria written as adjectives | Cannot judge PASS / FAIL | Write checkable conditions |
-| Dumping the whole conversation to the executor after FAIL | Noise, changes go off-track | Attach only precise blocking items and evidence |
-| Retrying infinitely or quietly loosening criteria | Infinite loop / fake pass | 3-round limit, stop and report |
-| Not waiting or reading results after async dispatch | Proceeding on guesses | Wait for results and read output |
-| Treating a failure notification as completion | Missed deliverables | Read output, recover or re-dispatch |
-| gac commit before PASS | Defects fossilized in history | Main agent commits only after PASS |
-| `git add -A` or broad gac commit dragging unrelated changes | Polluted commits | Commit only this step's reviewed changes |
-| Marking a step PASS after commit failure | False delivery state | Not closed; fix and retry or report blocker |
-| Using `--force` / `--no-verify` to bypass gac protection | Broken history / skipped quality gates | Only with explicit user consent |
-| Copying one framework's tool names | Breaks when framework changes | Match by capability form |
+| Workspace-mode OCR with before/after hash checks | ABA race: reviewed B, committed A | Candidate commit + detached worktree; OCR range `step_base..candidate_commit` |
+| Reviewing a moving workspace / no snapshot | Committed code differs from reviewed code | Immutable candidate commit; verify tree+parent after commit |
+| Editing after PASS without invalidation | Unreviewed content slips in | Any content change voids PASS; new snapshot + new `review_id` |
+| `gac --push` before tree verification / pushing a bad commit | Bypasses gate, bad code leaves the machine | `gac -y` → verify tree+parent → optional separate `git push` only if user asked |
+| Re-snapshotting over `step_base_commit` after a bad commit | Loses original review scope | Keep original `step_base_commit`; review `step_base..HEAD` or soft-reset then re-review |
+| Retrying forever in final loop | Endless loop | Task-level retry budget; exhausted → BLOCKED report |
+| Confusing `task_base_commit` and `step_base_commit` | Wrong review range | Record both separately; never overwrite |
+| Running old tests in old checkout only | Doesn't prove no regression | Extract baseline tests from `step_base` and run against candidate implementation |
+| Treating L0/L1 verification as equal to L3 | Overstated assurance | Record isolation level; lower levels are attested, not enforced |
+| Optional step skipped with no terminal state | Flow ambiguity / deadlock | `SKIPPED` legal terminal state with reason; remaining steps still green |
+| OCR skipped files unreviewed but PASS | Coverage gap | Coverage gate: manual review + evidence or BLOCKED |
+| Ledger only in chat memory | Lost on resume | Persistent `.git/vsl/state.json`; reconcile with Git on resume |
+| Code step with empty diff treated as no-code | Missed deliverable | Code step empty diff = FAIL; only declared no-code steps skip OCR/commit |
+| Steps coupled so omitting one breaks others | Partial delivery broken | Business-isolated steps; atomic shared changes |
+| Main agent self-implements and self-verifies | Self-confirmation bias | Dispatch executor, then snapshot + OCR |
+| Letting executor run OCR / "verify too" | Review bypassed | Main agent runs OCR and verifies |
+| Skipping OCR / relying on executor description | Rubber-stamp review | OCR mandatory; verify comments |
+| OCR comments unverified | False positives / missed defects | Verify each; counter-evidence for false positives |
+| Truncating OCR output with head/tail | Lost comments | `--output` then read fully |
+| Silently editing criteria/tests to pass | Fake pass | Freeze hashes; separate test-change review; explicit user-approved changes |
+| Requiring push before next step | Blocks on remote/network | Commit only; push optional on user request |
+| Deadlocking investigation steps | No diff to review/commit | Explicit `no-code` path with deliverable verification |
+| Ignoring requirements gate / derived-only checks | Complete process, wrong result | Traceability matrix + user confirmation + final verbatim check |
+| Omitting final integration acceptance | Cross-step regressions/missed requirements | Mandatory final acceptance: invariants + cumulative regression + OCR range + verbatim check |
+| Bypassing `vsl` gates by manual state edits | Broken discipline | Use `vsl` for transitions; model does judgment, CLI enforces state |
 
 ## Reference Files
 
-- Execution brief template, snapshot & OCR review / adjudication record format, ledger template → [references/briefs.md](references/briefs.md)
-- Cross-framework adaptation details (pi / Claude Code / Codex / execution forms A, B, C) → [references/framework-adapters.md](references/framework-adapters.md)
-- Failure classification and handling (incl. OCR / gac / snapshot / test-tampering failures), task-type mapping, full example, OCR & gac cheat sheet → [references/edge-cases.md](references/edge-cases.md)
+- Execution brief, snapshot/adjudication record, ledger schema, dispatch checklist → [references/briefs.md](references/briefs.md)
+- Framework adapters & verification isolation levels (L0–L3) → [references/framework-adapters.md](references/framework-adapters.md)
+- Failure handling, business-isolation & recovery edge cases, full example, cheat sheet → [references/edge-cases.md](references/edge-cases.md)
+- State machine / evidence gate CLI → [scripts/vsl.py](scripts/vsl.py)
