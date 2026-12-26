@@ -1,136 +1,136 @@
-# 跨框架适配指南
+# Cross-Framework Adaptation Guide
 
-本文件是 [SKILL.md](../SKILL.md) 的配套参考。SKILL.md 只规定过程与职责，本文件说明如何把它落到 pi、Claude Code、Codex 及其他 agent 框架上。评审阶段统一使用 OCR 评审，**不需要检验子代理**；执行阶段按框架能力选择形态 A / B / C。
+This file accompanies [SKILL.md](../SKILL.md). SKILL.md defines process and responsibilities only; this file explains how to apply it in pi, Claude Code, Codex, and other agent frameworks. The review stage always uses OCR review, so **no verifier subagent is needed**; the execution stage chooses Form A / B / C based on framework capabilities.
 
-## 目录
+## Contents
 
-- [一、能力探测清单](#一能力探测清单)
-- [二、形态 A：执行子代理](#二形态-a执行子代理)
-- [三、形态 B：只有独立会话 / 一次性调用](#三形态-b只有独立会话--一次性调用)
-- [四、形态 C：单 agent 执行](#四形态-c单-agent-执行)
-- [五、各框架映射](#五各框架映射)
-- [六、跨框架可移植性注意](#六跨框架可移植性注意)
+- [1. Capability probe checklist](#1-capability-probe-checklist)
+- [2. Form A: Execution subagent](#2-form-a-execution-subagent)
+- [3. Form B: Independent session / one-shot call only](#3-form-b-independent-session--one-shot-call-only)
+- [4. Form C: Single-agent execution](#4-form-c-single-agent-execution)
+- [5. Framework mapping](#5-framework-mapping)
+- [6. Cross-framework portability notes](#6-cross-framework-portability-notes)
 
-## 一、能力探测清单
+## 1. Capability probe checklist
 
-开始任务前，查看当前框架的工具列表与文档，回答：
+Before starting, inspect the framework's tool list and docs and answer:
 
-1. 能否起**独立上下文**的子代理 / subagent 来当执行 agent？工具名可能是 `subagent`、`agent`、`task`、`delegate`、`spawn` 等。
-2. 能否给执行子代理**写 + 命令执行**工具权限？
-3. 子代理结果如何返回？同步返回 / 异步任务 id + 等待工具 / 写入结果文件 / 完成通知。
-4. 能否恢复或续跑之前的子代理会话（session id / resume）？
-5. 是否有**独立会话或一次性无状态调用**方式（CLI headless 模式、新会话、独立进程）？
-6. 是否有任务 / 计划跟踪工具（可选，用于登记 step 台账）？
-7. OCR 评审能否运行：`ocr` CLI 是否可用、provider 是否已配置（`ocr config` / `~/.opencodereview/config.json`）？走原生 `ocr review` 还是 delegate 模式？
-8. `gac` 是否可用（`gac --version`、`gac config`）；仓库是否有远端与当前分支上游（`git remote -v`、`git status -sb`）？
+1. Can it spawn an **independent-context** subagent / subagent to act as the execution agent? Tool names may be `subagent`, `agent`, `task`, `delegate`, `spawn`, etc.
+2. Can the execution subagent be given **write + command execution** tool permissions?
+3. How are subagent results returned? Sync return / async task id + wait tool / result file / completion notification.
+4. Can a prior subagent session be resumed / continued (session id / resume)?
+5. Is there an **independent session or one-shot stateless call** mechanism (CLI headless mode, new session, separate process)?
+6. Is there a task / plan tracking tool (optional, for the step ledger)?
+7. Can OCR review run: is the `ocr` CLI available and is a provider configured (`ocr config` / `~/.opencodereview/config.json`)? Native `ocr review` or delegate mode?
+8. Is `gac` available (`gac --version`, `gac config`); does the repo have a remote and does the current branch have an upstream (`git remote -v`, `git status -sb`)?
 
-按结论选执行形态：
+Choose the execution form from the answers:
 
-- 第 1、2 条满足 → **形态 A**（执行子代理）
-- 有独立上下文能力但无法角色化 / 限权 → **形态 B**（独立会话 / 一次性调用）
-- 以上都没有 → **形态 C**（主 agent 亲自执行）
+- Items 1 and 2 satisfied → **Form A** (execution subagent)
+- Independent-context capability exists but cannot be role-scoped / permission-limited → **Form B** (independent session / one-shot call)
+- None of the above → **Form C** (main agent executes itself)
 
-把选定的形态、OCR 模式与 gac 可用性记在计划里。无论哪种形态，**评审阶段都跑 OCR 评审，由主 agent 运行并核实裁决，PASS 后用 gac 提交推送**。
+Record the chosen form, OCR mode, and gac availability in the plan. Regardless of form, **the review stage always runs OCR review, run and adjudicated by the main agent, and after PASS commits and pushes with gac**.
 
-## 二、形态 A：执行子代理
+## 2. Form A: Execution subagent
 
-每个 step：
+Each step:
 
-1. **主 agent** 写执行 brief → 派给执行子代理（写权限 + 命令执行）→ 等待并读取结果。
-2. **主 agent** 自己运行 OCR 评审（workspace 模式）→ 完整读取报告 → 逐条核实 OCR 评论 → 亲自核对验收标准并运行验证命令 → 产出 `Verdict` 裁决记录。
-3. **主 agent** 按 Verdict 裁决：
-   - PASS → 主 agent 运行 `gac -y --push` 提交推送并核对结果 → 关闭本步进入下一步；
-   - FAIL → 把阻塞项附入新一轮执行 brief，回到第 1 步；修复后重新运行 OCR 评审并重新核实。
+1. **Main agent** writes the execution brief → dispatches to the execution subagent (write + command execution tools) → waits for and reads the result.
+2. **Main agent** runs OCR review itself (workspace mode) → reads the full report → verifies every OCR comment → checks acceptance criteria personally and runs verification commands → produces the `Verdict` adjudication record.
+3. **Main agent** adjudicates:
+   - PASS → main agent runs `gac -y --push` to commit and push, verifies result → closes step and moves on;
+   - FAIL → attaches blocking items to the next execution brief and returns to step 1; after the fix, re-run OCR review and re-verify.
 
-要点：
+Key points:
 
-- 执行与评审分离：执行是子代理，评审是 OCR（独立模型 / provider），**不复用执行者做评审**，不派检验子代理。
-- 重试时执行子代理可以恢复原会话（如果框架支持），也可以新起；但任务书都必须是自包含的。
-- 异步时等结果再评审；不要轮询空转，按框架的等待 / 通知机制处理。
-- 顺序依赖的 step 不并行派发；只有当前 step PASS 且提交推送后才派下一步。
-- OCR 与 gac 分工固定：**主 agent 跑 OCR 评审并核实**；**主 agent 跑 gac 提交推送**（不交给执行子代理）。
+- Execution and review are separated: execution is a subagent, review is OCR (independent model / provider). **Never reuse the executor as reviewer**, and do not dispatch a verifier subagent.
+- On retries, the execution subagent may resume its original session (if supported) or start fresh; either way the brief must be self-contained.
+- In async setups, wait for the result before reviewing; do not spin-poll; follow the framework's wait / notification mechanism.
+- Do not dispatch steps with sequential dependencies in parallel; dispatch the next step only after the current step PASS and commit+push succeeded.
+- OCR and gac roles are fixed: **main agent runs OCR review and verifies**; **main agent runs gac commit+push** (never handed to the execution subagent).
 
-## 三、形态 B：只有独立会话 / 一次性调用
+## 3. Form B: Independent session / one-shot call only
 
-没有角色化 subagent，但框架能开干净上下文（新会话、headless CLI、独立进程）时：
+When there is no role-based subagent but the framework can open a clean context (new session, headless CLI, separate process):
 
-- **执行上下文**：把执行 brief 写入任务输入（或文件），开一个干净会话说“按此 brief 执行”；要求不提交、不推送。
-- **OCR 评审**：执行完成后，由主 agent 在当前工作区运行 OCR 评审（`ocr review`），完整读取报告并核实评论与验收标准；不需要另开评审会话。
-- 结果传递：执行输出落盘到日志文件或作为命令行输出返回，主 agent 读取后再评审裁决。
-- 主 agent 不要把自己的长对话原样塞进一次性调用——只给 brief 里列出的必要信息。
+- **Execution context**: put the execution brief into the task input (or a file), open a clean session saying "execute per this brief"; require no commit and no push.
+- **OCR review**: after execution completes, the main agent runs OCR review in the current workspace (`ocr review`), reads the full report and verifies comments and acceptance criteria; no separate review session is needed.
+- Result passing: execution output is written to a log file or returned as command-line output; the main agent reads it before reviewing and adjudicating.
+- Do not paste the main agent's whole long conversation into a one-shot call — give only the necessary information listed in the brief.
 
-示例流程（命令名仅为示意，以本机帮助为准）：
+Example flow (command names illustrative; check local help):
 
 ```
-# 执行上下文（独立会话）
+# Execution context (independent session)
 <cli> run --prompt-file step1-exec-brief.md > step1-exec.log
-# 主 agent 读取执行日志后，对当前工作区运行 OCR 评审
+# Main agent reads execution log, then runs OCR review on current workspace
 ocr review --audience agent --analysis --format json --output step1-ocr.json --background "..."
-# 主 agent 核实 OCR 评论 + 验收标准 → 裁决 → PASS 后 gac -y --push
+# Main agent verifies OCR comments + acceptance criteria → adjudicate → after PASS, gac -y --push
 ```
 
-## 四、形态 C：单 agent 执行
+## 4. Form C: Single-agent execution
 
-既无 subagent 也无独立上下文时，在同一会话内用**明确阶段切换**完成分步闭环，仍然一步一闭环：
+When neither subagents nor independent contexts exist, complete the stepwise loop in the same session using **explicit phase switches**, still one loop per step:
 
-**Phase 1 — 执行**：按执行 brief 完成本步，记录修改清单与自验输出；不提交、不推送。
+**Phase 1 — Execute**: complete this step per the execution brief, record change list and self-verification output; no commit, no push.
 
-**Phase 2 — 评审**（明确切到「评审者视角」，按 [briefs.md](briefs.md) 的裁决记录格式产出报告）：
+**Phase 2 — Review** (switch explicitly to "reviewer perspective" and produce the adjudication record format from [briefs.md](briefs.md)):
 
-1. 重新从用户原始需求中读出本步验收标准（不依赖执行时的自我解释）。
-2. **运行 OCR 评审**（`ocr review --audience agent --analysis --format json --output <临时文件> --background "<本步背景>"`），完整读取输出，逐条核实 OCR 评论（证实阻塞项 / 排除误报）。
-3. 重跑验证命令，贴真实输出与退出码。
-4. 查看完整 diff，确认没有越界修改。
-5. 逐条核对验收标准，并主动**找茬**：边界输入、错误路径、回归、遗漏需求。
-6. 输出裁决记录（含 OCR 评审摘要与原始报告路径）。
+1. Re-read this step's acceptance criteria from the user's original requirements (do not rely on self-interpretation during execution).
+2. **Run OCR review** (`ocr review --audience agent --analysis --format json --output <temp file> --background "<step context>"`), read the output in full, and verify every OCR comment (confirm blocking items / discard false positives).
+3. Re-run verification commands and paste real output and exit codes.
+4. Review the full diff, confirm no out-of-scope changes.
+5. Check each acceptance criterion and actively **look for trouble**: edge inputs, error paths, regressions, missed requirements.
+6. Output the adjudication record (with OCR review summary and original report path).
 
-- FAIL → 回到 Phase 1 修复 → 再次进入 Phase 2 重验（重新跑 OCR），直到 PASS 或达到重试上限。
-- PASS → 运行 `gac -y --push`，核对 commit 与推送成功后关闭本步。
-- 交付时注明：「本框架不支持 subagent，各 step 采用单 agent 执行 + OCR 评审」。
+- FAIL → return to Phase 1 to fix → enter Phase 2 again to re-review (re-run OCR), until PASS or the retry limit.
+- PASS → run `gac -y --push`, verify commit and push succeeded, then close this step.
+- In the final report note: "This framework does not support subagents; each step uses single-agent execution + OCR review."
 
-## 五、各框架映射
+## 5. Framework mapping
 
-> 工具名会随版本变化，使用前以当前环境实际可用工具 / 帮助输出为准；关键是**能力形态**，不是名字。OCR 评审与 gac 提交推送在所有框架中都是同一套 CLI 环节，由主 agent 执行。
+> Tool names change across versions; rely on what is actually available in the current environment / help output. What matters is the **capability form**, not the name. OCR review and gac commit+push are the same CLI steps in all frameworks, run by the main agent.
 
 ### pi
 
-- 委托工具：`acp_delegate`，角色 `worker`（读写执行）、`researcher`（只读调研）、`reviewer`（只读评审）、`planner`、`oracle`。
-- 执行 agent：`acp_delegate({ agent: "worker", task: <执行 brief> })`；调研类 step 用 `researcher`。
-- 结果获取：异步 run 用 `acp_delegate_wait({ runId })` 阻塞等待；完成通知到达后读结果文件；失败 / 取消的 run 保留输出文件，可用 `resumeFrom: "<runId>"` 续跑，或读输出后重派。
-- OCR 评审：主 agent 运行 `ocr` 评审（按 `open-code-review` skill 使用；原生不可用时经用户同意改用 `open-code-review-delegate`），不另派 reviewer 子代理。
-- 提交推送：裁决 PASS 后由主 agent 运行 `gac -y --push`，核对 `git log -1`、`git status -sb`、`git rev-list @{u}..HEAD` 后再派发下一步。
-- 注意事项：`worker` 不能自评；异步失败通知不是完成。
+- Delegation tool: `acp_delegate`, roles `worker` (read/write/execute), `researcher` (read-only investigation), `reviewer` (read-only review), `planner`, `oracle`.
+- Execution agent: `acp_delegate({ agent: "worker", task: <execution brief> })`; use `researcher` for investigation steps.
+- Fetching results: use `acp_delegate_wait({ runId })` to block for async runs; read the result file when the completion notification arrives; failed / cancelled runs keep their output files and can be continued with `resumeFrom: "<runId>"`, or read the output and re-dispatch.
+- OCR review: the main agent runs `ocr` review (following the `open-code-review` skill; if native is unavailable, switch to `open-code-review-delegate` with user consent); do not dispatch a reviewer subagent.
+- Commit and push: after adjudicating PASS, the main agent runs `gac -y --push`, verifies `git log -1`, `git status -sb`, `git rev-list @{u}..HEAD` before dispatching the next step.
+- Notes: `worker` must not self-review; an async failure notification is not completion.
 
 ### Claude Code
 
-- 通过子代理（Task / Agent 工具，或在 `.claude/agents/` 定义自定义执行子代理）实现形态 A。
-- 可定义执行子代理（如 `step-executor`，tools 含 Read / Edit / Write / Bash）。
-- 主 agent 在执行子代理完成后运行 `ocr review` 并核实评论与验收标准，然后 `gac -y --push`。
-- 若当前环境没有可用的子代理工具，按形态 B（独立会话）或形态 C（单 agent 执行）降级。
-- 把本 skill 放在项目的 `.claude/skills/verified-step-loop/SKILL.md` 或用户级 skills 目录即可被识别（Agent Skills 格式）。
+- Implement Form A via subagents (Task / Agent tool, or custom execution subagents in `.claude/agents`).
+- You can define an execution subagent (e.g. `step-executor`, tools including Read / Edit / Write / Bash).
+- After the execution subagent completes, the main agent runs `ocr review`, verifies comments and acceptance criteria, then runs `gac -y --push`.
+- If no subagent tool is available in the current environment, fall back to Form B (independent session) or Form C (single-agent execution).
+- Place this skill in `.claude/skills/verified-step-loop/SKILL.md` of the project or in the user-level skills directory to be detected (Agent Skills format).
 
-### Codex（OpenAI Codex CLI / IDE）
+### Codex (OpenAI Codex CLI / IDE)
 
-- 不同版本对 subagent 的支持不同：若当前版本提供子代理 / 多 agent 工具，则按形态 A 映射执行角色。
-- 若没有角色化 subagent，但有非交互 / 一次性执行方式（如 `codex exec` 或等价命令，具体参数以 `codex --help` 为准），用独立调用充当执行，按形态 B 执行。
-- 若连独立会话也不可得，按形态 C 由主 agent 执行后切到评审视角做 OCR 评审。
-- 若 Codex 通过 `AGENTS.md` 加载规范：在 `AGENTS.md` 中引用本 skill 的路径并复述触发条件（与本 skill 的 description 一致），让 Codex 在涉及分步验收的任务时读取正文。
+- Subagent support differs across versions: if the current version provides subagent / multi-agent tools, map the execution agent per Form A.
+- If there is no role-based subagent but a non-interactive / one-shot execution mode exists (e.g. `codex exec` or equivalent; see `codex --help`), use an independent call as the execution agent per Form B.
+- If even an independent session is unavailable, use Form C: the main agent executes, then switches to reviewer perspective for OCR review.
+- If Codex loads instructions via `AGENTS.md`: reference this skill's path in `AGENTS.md` and restate the trigger conditions (consistent with this skill's description), so Codex reads the body for tasks involving stepwise verification.
 
-### 其他框架（Cursor、Gemini CLI、OpenCode、Windsurf、自研 agent 等）
+### Other frameworks (Cursor, Gemini CLI, OpenCode, Windsurf, custom agents, etc.)
 
-按「能力探测清单」对号入座：
+Match against the capability probe checklist:
 
-- 有 subagent 且可限权 → 形态 A；
-- 无 subagent 但有新会话 / headless / 独立进程 → 形态 B；
-- 都没有 → 形态 C。
+- Has a subagent with permission limits → Form A;
+- No subagent but has new sessions / headless / separate process → Form B;
+- Neither → Form C.
 
-工具名不同不影响流程：始终是「主 agent 派执行 → OCR 评审 → 主 agent 核实裁决 → PASS 后 gac 提交推送」。
+Different tool names don't change the flow: always "main agent dispatches execution → OCR review → main agent verifies and adjudicates → after PASS, gac commit+push".
 
-## 六、跨框架可移植性注意
+## 6. Cross-framework portability notes
 
-- **角色名稳定，工具名局部化**：流程文档只使用「主 agent / 执行 agent / OCR 评审」；具体工具名只出现在映射表里，换框架时只改映射。
-- **不把框架专属特性写成必需步骤**：如任务 id、wait 工具、`resumeFrom`、完成通知都是各框架的优化能力；缺失时用“等结果返回 / 读输出文件”这类通用方式替代。
-- **评审不依赖子代理**：OCR 是 CLI，任何框架都能运行；主 agent 负责运行与核实。
-- **Skill 文件形态**：保持标准 `SKILL.md` + YAML frontmatter（`name`、`description`），Claude Code、pi 等直接识别；通过 `AGENTS.md` 加载的框架则在 `AGENTS.md` 里写指针与触发条件。
-- **交付透明**：在最终报告里说明本次采用的是形态 A / B / C（以及框架名），读者能判断执行与评审的独立性程度。
-- **OCR 与 gac 是跨框架固定环节**：评审由主 agent 运行 OCR（`open-code-review` skill），提交推送由主 agent 运行 `gac`。框架未安装对应 skill 时，按对应 skill 文档安装或直接按 CLI 用法执行；不要因为框架不同而跳过或改写这两个环节。
+- **Stable role names, localized tool names**: the workflow docs use only "main agent / execution agent / OCR review"; framework-specific tool names appear only in mapping tables.
+- **Do not make framework-specific features mandatory**: task ids, wait tools, `resumeFrom`, completion notifications are optimizations; when missing, use generic alternatives like "wait for result return / read output file".
+- **Review does not depend on subagents**: OCR is a CLI that runs in any framework; the main agent runs and verifies it.
+- **Skill file format**: keep standard `SKILL.md` + YAML frontmatter (`name`, `description`) so Claude Code, pi, etc. detect it directly; frameworks loading via `AGENTS.md` get a pointer and trigger conditions there.
+- **Delivery transparency**: in the final report state which form (A / B / C) and framework was used, so readers can judge the independence of execution and review.
+- **OCR and gac are fixed cross-framework steps**: review is run by the main agent via OCR (`open-code-review` skill); commit and push are run by the main agent via `gac`. If a framework has not installed the corresponding skill, install it per that skill's docs or follow the CLI usage directly; never skip or rewrite these two steps because the framework differs.

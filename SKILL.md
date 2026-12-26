@@ -1,157 +1,157 @@
 ---
 name: verified-step-loop
-description: 循环执行检验工作流（框架无关，可用于 pi、Claude Code、Codex 等任意 agent 框架）：把任务拆成有序 step，每步按「主 agent 规划派单 → 执行 agent 实现 → OCR 独立评审 → 主 agent 核实裁决」闭环；只有主 agent 核实 OCR 评论与验收标准后确认 PASS 才进入下一步，FAIL 就带证据回到执行 agent 修复并重新 OCR 评审，循环直到通过；PASS 后使用 gac 生成 Conventional Commit 并提交推送。适用于需要分步交付、每步可验证的任务。当用户要求“循环执行检验”“分步执行、每步验收”“做完一步检验一步，通过再下一步”“step by step 验证”“每步都要有验收”时使用；凡任务包含多个可验收阶段且框架支持 subagent 时也必须使用——即使没有明说“循环检验”。
+description: Framework-agnostic looped execution and verification workflow (works with pi, Claude Code, Codex, and any agent framework). Break work into ordered steps; each step runs a closed loop of "main agent plans and dispatches -> execution agent implements -> OCR performs independent review -> main agent verifies and adjudicates". Proceed to the next step only when the main agent confirms PASS after verifying OCR comments against the acceptance criteria; on FAIL, send evidence back to the execution agent, fix, and re-run OCR review until it passes. After PASS, use gac to generate a Conventional Commit and commit + push. Use for tasks that need stepwise delivery and per-step verification. Trigger when the user asks for "looped execution verification", "step-by-step verification", "verify each step before moving on", "step by step verify", "one loop per step", or when a task has multiple verifiable stages and the framework supports subagents — even if the user does not explicitly say "loop verification".
 ---
 
-# 循环执行检验（主 → 执行 → OCR 评审 → 核实裁决 → PASS 才下一步）
+# Looped Execution & Verification (Main → Execute → OCR Review → Adjudicate → PASS before next step)
 
-**核心机制**：每个 step 走「主 agent 规划派单 → 执行 agent 实现 → OCR 独立评审 → 主 agent 核实与裁决」闭环。OCR 是独立的评审者（独立模型 / provider，不共享执行上下文），代替传统的检验子代理；主 agent 负责运行 OCR、逐条核实 OCR 评论、亲自核对验收标准并给出 Verdict。**PASS** 后由主 agent 用 `gac` 提交推送并进入下一个 step；**FAIL** 则带着证据回到执行 agent 修复，再重新跑 OCR 评审，直到 PASS（或触发重试上限后停下上报）。
+**Core mechanism**: Every step runs a closed loop: "main agent plans and dispatches → execution agent implements → OCR performs independent review → main agent verifies and adjudicates". OCR is the independent reviewer (a separate model / provider, sharing no execution context) and replaces a traditional verification subagent. The main agent runs OCR, verifies every OCR comment one by one, checks the acceptance criteria personally, and issues a Verdict. After **PASS**, the main agent commits and pushes with `gac`, then proceeds to the next step. On **FAIL**, evidence goes back to the execution agent for a fix, then OCR review runs again, looping until PASS (or stopping and reporting once the retry limit is reached).
 
-本 skill 只规定**过程与职责**，不绑定任何框架的工具名；评审与提交分别使用 OCR（`open-code-review`）与 `gac` 两个跨框架 CLI；具体框架如何映射见下方「执行形态适配」。
+This skill defines **process and responsibilities** only and is not tied to any framework's tool names. Review and commit use two cross-framework CLIs: OCR (`open-code-review`) and `gac`. See "Execution Form Adaptation" below for framework mapping.
 
-## 铁律
+## Iron Rules
 
-1. **一步一闭环**：每个 step 必须经过 执行 → OCR 评审 → 主 agent 核实裁决 → PASS，才能进入下一个 step。不合并、不跳过、不口头豁免。
-2. **职责分离**：
-   - **主 agent**：拆解、写验收标准、派单、运行 OCR 评审、核实 OCR 评论与验收标准、裁决、维护台账，PASS 后提交推送；不代执行 agent 干活。
-   - **执行 agent**：只负责本 step 的实现 / 调研，交付改动与自验证据；不评审自己、不提交、不推送。
-   - **OCR 评审**：由独立模型 / provider 对 diff 做评审，输出待核实评论；不是子代理，但同样独立于执行者。
-   - 执行者不自评；OCR 评论必须由主 agent 核实后才算数；主 agent 不跳过 OCR 直接放行。
-3. **先定标准，再派单**：每个 step 的验收标准必须可检查、可穷尽；写不出可检验的标准就先不派单。
-4. **证据裁决**：PASS / FAIL 依据可核查的证据（OCR 评论核实结果、命令输出、测试结果、diff、file:line），"我觉得没问题" 不构成 PASS。
-5. **独立上下文**：执行子代理看不到主 agent 的对话历史，因此派出的任务书必须自包含（背景、范围、验收标准、路径、验证方式、上轮失败证据）。
-6. **不通过不前进**：FAIL 后不允许执行下一步，也不允许擅自降低验收标准。
-7. **评审走 OCR**：评审阶段必须调用 OCR（`open-code-review`，原生 `ocr review`；原生不可用时经用户同意走 `open-code-review-delegate`）对本步改动做代码评审。OCR 的每条评论都是待核实的线索，必须亲自核实（读码 / 复现），不能原样当结论，也不能只看执行者的描述。
-8. **通过才提交推送**：只有 Verdict = PASS 后，才由主 agent 用 `gac` 生成 Conventional Commit 并提交推送（默认 `gac -y --push`）。未 PASS 不提交、不推送；提交或推送失败时该 step 不算关闭。
+1. **One loop per step**: Every step must pass Execute → OCR Review → Main-agent Verification & Adjudication → PASS before the next step. No merging, no skipping, no verbal exemptions.
+2. **Separation of responsibilities**:
+   - **Main agent**: breaks down work, writes acceptance criteria, dispatches work, runs OCR review, verifies OCR comments and acceptance criteria, adjudicates, maintains the ledger, and commits + pushes after PASS. Does not do the execution agent's work.
+   - **Execution agent**: implements or investigates only this step and returns the changes with self-verification evidence. Does not review its own work, commit, or push.
+   - **OCR review**: an independent model / provider reviews the diff and outputs claims to be verified. It is not a subagent, but it is independent of the executor.
+   - Executors never self-review; OCR comments only count after the main agent verifies them; the main agent never skips OCR and approves directly.
+3. **Criteria first, then dispatch**: Each step's acceptance criteria must be checkable and exhaustive. If you cannot write testable criteria, do not dispatch yet.
+4. **Evidence-based adjudication**: PASS / FAIL must rest on verifiable evidence (OCR comment verification results, command output, test results, diff, file:line). "I think it's fine" is not a PASS.
+5. **Independent context**: The execution subagent does not see the main agent's conversation history, so every brief must be self-contained (background, scope, acceptance criteria, paths, verification commands, previous failure evidence).
+6. **No progress without PASS**: After FAIL, do not proceed to the next step and do not lower the acceptance criteria on your own.
+7. **Review via OCR**: The review stage must invoke OCR (`open-code-review`, native `ocr review`; if native is unavailable, use `open-code-review-delegate` with user consent) on the step's changes. Every OCR comment is a claim to verify by reading code or reproducing; never treat it as a conclusion as-is, and never rely only on the executor's description.
+8. **Commit only after PASS**: Only after Verdict = PASS does the main agent use `gac` to generate a Conventional Commit and commit + push (default `gac -y --push`). No commit or push before PASS; a failed commit or push does not close the step.
 
-## 执行形态适配：先探测能力，再选执行形态
+## Execution Form Adaptation: Probe Capabilities, Then Choose an Execution Form
 
-开始前先做一次**能力探测**（把结论记在计划里）：当前框架有没有可起独立上下文的 subagent 来当执行 agent？能否限定工具权限？结果如何返回（同步 / 异步 wait / 文件 / 通知）？
+Before starting, do a **capability probe** (record the conclusion in the plan): Can the current framework spawn a subagent with an independent context to act as the execution agent? Can tool permissions be restricted? How are results returned (sync / async wait / file / notification)?
 
-同时探测评审与提交工具：
+Also probe the review and commit tools:
 
-- **OCR**：`ocr --version` 可用且已配置 provider（如 `~/.opencodereview/config.json` / `ocr config`）→ 走原生 `open-code-review` skill（`ocr review`）；`ocr` CLI 缺失则请用户同意后安装 `npm i -g @alibaba-group/open-code-review`，或停下报告阻塞；原生 LLM 连接失败时经用户同意改用 `open-code-review-delegate` skill（用宿主模型，同样依赖 `ocr` CLI）。不得静默跳过 OCR 评审。
-- **gac**：`gac --version` 与 `gac config` 可用；确认仓库有远端与当前分支上游（`git remote -v` / `git status -sb`）。`gac -y --push` 属于用户指定的无人值守流水线，允许非交互提交。
-- **评审不需要子代理**：OCR 承担独立评审角色，由主 agent 直接运行并核实结果；不再派「检验 agent」。
+- **OCR**: If `ocr --version` works and a provider is configured (e.g. `~/.opencodereview/config.json` / `ocr config`) → use the native `open-code-review` skill (`ocr review`). If the `ocr` CLI is missing, ask the user for consent to install `npm i -g @alibaba-group/open-code-review`, or stop and report a blocker. If the native LLM connection fails, switch to the `open-code-review-delegate` skill with user consent (uses the host model, still requires the `ocr` CLI). Never silently skip OCR review.
+- **gac**: `gac --version` and `gac config` work; confirm the repo has a remote and the current branch has an upstream (`git remote -v` / `git status -sb`). `gac -y --push` is an unattended pipeline specified by the user, so non-interactive commits are allowed.
+- **Review needs no subagent**: OCR fills the independent reviewer role; the main agent runs it directly and verifies results. No "verifier agent" is dispatched.
 
-执行形态按「执行 agent 如何获得独立上下文」选择：
+Choose the execution form based on how the execution agent gets an independent context:
 
-| 能力形态 | 判定 | 做法 |
+| Form | Criteria | Approach |
 |---|---|---|
-| **A. 执行子代理** | 能起独立上下文子代理并给写 + 执行工具 | 派执行子代理实现 → 主 agent 运行 OCR 评审 + 核实裁决 → PASS 后 gac 提交推送 |
-| **B. 独立会话 / 一次性调用** | 没有角色化 subagent，但框架可开干净上下文（新会话、headless、独立进程） | 用独立会话充当执行 agent；主 agent 运行 OCR 评审 + 核实裁决 + gac |
-| **C. 单 agent 执行** | 既无 subagent 也无独立上下文 | 主 agent 亲自执行本步（注明“单 agent 执行”），完成后切到评审视角：运行 OCR + 核实所有评论 + 亲自重跑验证 → PASS 后 gac 提交推送 |
+| **A. Execution subagent** | Can spawn an independent-context subagent with write + command tools | Dispatch execution subagent → main agent runs OCR review and verifies/adjudicates → after PASS, gac commit + push |
+| **B. Independent session / one-shot call** | No role-based subagent, but the framework can open a clean context (new session, headless, separate process) | Use an independent session as the execution agent; main agent runs OCR review, verifies/adjudicates, and runs gac |
+| **C. Single-agent execution** | Neither subagents nor independent contexts available | Main agent executes the step itself (note "single-agent execution"), then switches to reviewer perspective: run OCR, verify every comment, re-run verification in person → after PASS, gac commit + push |
 
-常见框架的映射（仅为示例，工具名随版本变化，以当前环境实际可用工具为准）：
+Common framework mapping (examples only; tool names change across versions — rely on what is actually available):
 
-| 框架 | 执行 agent | OCR 评审 / 裁决 | 提交推送 | 备注 |
+| Framework | Execution agent | OCR review / adjudication | Commit & push | Notes |
 |---|---|---|---|---|
-| pi | `acp_delegate`：`worker`（调研类用 `researcher`） | 主 agent 运行 `ocr` 并核实 | 主 agent 运行 `gac -y --push` | 异步派发后用 `acp_delegate_wait` 取结果；失败 run 可 `resumeFrom` |
-| Claude Code | 执行子代理（Task / Agent 工具，或 `.claude/agents` 自定义执行者） | 主 agent 运行 `ocr` 并核实 | 主 agent 运行 `gac -y --push` | 没有执行子代理时用独立会话或主 agent 执行 |
-| Codex | 有 subagent 工具则用执行角色；否则用独立会话 / 一次性调用 | 主 agent 运行 `ocr` 并核实 | 主 agent 运行 `gac -y --push` | 具体命令以本机 `codex --help` 为准 |
-| 其他 | 有写权限子代理用子代理，否则独立会话或主 agent 执行 | 主 agent 运行 `ocr` 并核实 | 主 agent 运行 `gac -y --push` | 都没有 → 形态 C |
+| pi | `acp_delegate`: `worker` (use `researcher` for investigation) | Main agent runs `ocr` and verifies | Main agent runs `gac -y --push` | Fetch async results with `acp_delegate_wait`; failed runs support `resumeFrom` |
+| Claude Code | Execution subagent (Task / Agent tool, or a custom executor in `.claude/agents`) | Main agent runs `ocr` and verifies | Main agent runs `gac -y --push` | Without an execution subagent, use an independent session or main-agent execution |
+| Codex | Use a subagent tool if available; otherwise an independent session / one-shot call | Main agent runs `ocr` and verifies | Main agent runs `gac -y --push` | Check `codex --help` for exact commands |
+| Others | Use a write-capable subagent if available, otherwise an independent session or main-agent execution | Main agent runs `ocr` and verifies | Main agent runs `gac -y --push` | None available → Form C |
 
-支持 subagent 时**禁止**让执行 agent 自己跑 OCR / 自评通过；**禁止**主 agent 跳过 OCR 直接凭执行者描述放行。
-失败通知（如子代理报错、超时、被取消）不是完成：先读其输出，再决定恢复、重派或报告阻塞。
-各框架详细适配与探测清单见 [references/framework-adapters.md](references/framework-adapters.md)。
+When subagents are supported, **forbid** the execution agent from running OCR / approving its own work; **forbid** the main agent from skipping OCR and approving based on the executor's description.
+A failure notification (subagent error, timeout, cancellation) is not completion: read its output first, then decide whether to recover, re-dispatch, or report a blocker.
+See [references/framework-adapters.md](references/framework-adapters.md) for detailed per-framework adaptation and the probe checklist.
 
-## 工作流
+## Workflow
 
-### Step 0 — 主 agent：探测能力 + 工作区预检 + 拆解 + 制定验收标准
-- 探测框架能力，选定执行形态（A / B / C），记入计划。
-- 工作区与工具预检：`git status --short` 记录基线（默认要求干净；已有无关改动先提交/暂存或请用户处理，避免 OCR 评审与 gac 提交混入无关改动）；确认当前分支与远端；确认 OCR 模式（native / delegate）与 `gac` 可用；记下用于最终集成评审的基线 ref。
-- 把目标拆成有序 step；每个 step 小到一次可独立验收。单步任务也走完整闭环一次。
-- 每个 step 写清：目标、范围（允许修改 / 不要触碰）、不做清单、验收标准（可检查、可穷尽）、验证命令。
-- 验收标准必须来自用户需求，不擅自扩张或缩水；需求有歧义先问用户。
-- 建台账（模板见 [references/briefs.md](references/briefs.md)）。
-- **完成条件**：执行形态、OCR 模式与 gac 可用性已确认；工作区基线与目标分支已记录；每个 step 都有可执行的验收标准与验证方式，且 step 间依赖顺序明确。
+### Step 0 — Main agent: probe capabilities + preflight workspace + break down + write acceptance criteria
+- Probe framework capabilities, choose the execution form (A / B / C), and record it in the plan.
+- Workspace and tool preflight: record the baseline with `git status --short` (should be clean by default; commit/stash existing unrelated changes or ask the user, so OCR review and gac commits do not mix in unrelated changes); confirm the current branch and remote; confirm the OCR mode (native / delegate) and that `gac` works; note the base ref for final integration review.
+- Break the goal into ordered steps; each step should be small enough to be verified independently. Even a single-step task goes through one full loop.
+- For each step, specify: goal, scope (allowed to modify / must not touch), out-of-scope list, acceptance criteria (checkable, exhaustive), verification commands.
+- Acceptance criteria must come from user requirements; do not expand or shrink them on your own; ask the user if requirements are ambiguous.
+- Create the ledger (template in [references/briefs.md](references/briefs.md)).
+- **Completion criteria**: Execution form, OCR mode, and gac availability confirmed; workspace baseline and target branch recorded; every step has executable acceptance criteria and a verification method; dependencies between steps are clear.
 
-### Step 1 — 主 agent → 执行 agent
-- 写自包含执行 brief（完整模板见 [references/briefs.md](references/briefs.md)）：背景、本步目标、范围、验收标准、验证命令、相关路径；重试时附上轮评审的阻塞证据。
-- 按已选形态派给执行 agent（形态 A：执行子代理；形态 B：独立会话；形态 C：主 agent 进入执行阶段）。
-- 派发后必须等结果并读取结果文件 / 输出，再继续；异步框架不得凭“应该完成了”前进。
-- 执行方必须交回：修改清单（file:line）、真实验证命令与输出、遗留风险。执行 agent **不提交、不推送、不跑 OCR 评审**，改动留在工作区供主 agent 评审。
-- **完成条件**：执行方返回且结果已读取；主 agent 只确认“是否按 brief 交付”，不替代评审下结论。
+### Step 1 — Main agent → Execution agent
+- Write a self-contained execution brief (full template in [references/briefs.md](references/briefs.md)): background, step goal, scope, acceptance criteria, verification commands, relevant paths; on retries include the previous review's blocking evidence.
+- Dispatch to the execution agent according to the chosen form (Form A: execution subagent; Form B: independent session; Form C: main agent enters execution phase).
+- After dispatch, wait for and read the result file / output before continuing; in async frameworks never proceed on "it should be done by now".
+- The executor must return: list of changes (file:line), real verification commands and output, remaining risks. The execution agent **does not commit, push, or run OCR review**; changes stay in the workspace for the main agent to review.
+- **Completion criteria**: The executor returned and its result was read; the main agent only confirms "was the brief delivered", not replacing the review verdict.
 
-### Step 2 — 主 agent：OCR 评审 + 核实与验收裁决
-主 agent 自己运行 OCR（不交给执行 agent），然后亲自核实评论与验收标准，产出裁决记录。
+### Step 2 — Main agent: OCR review + verification & adjudication
+The main agent runs OCR itself (never delegates review to the executor), then personally verifies the comments and acceptance criteria and produces an adjudication record.
 
-- **2a. OCR 评审（必须）**：按 `open-code-review` skill 对当前工作区本步改动跑 OCR（workspace 模式，不加 `--from` / `--commit`）：
-  - 业务背景 = 本步目标 + 用户需求摘要 + 验收标准要点，通过 `--background` / `--background-file` 传入；
-  - 默认命令：`ocr review --audience agent --analysis --format json --output <临时文件> --background "<背景>"`；大 diff 或输出较长时必须 `--output` 落盘后**完整读取**，禁止用 `head` / `tail` 截断；
-  - 原生 provider 不可用或 LLM 连接失败时，按 `open-code-review-delegate` skill 用 `ocr delegate preview/rule` + 宿主模型完成评审（切换前需征得用户同意）；
-  - 记录 `mode`、`reviewable_files`、每文件 reviewed / skipped（含原因）、覆盖率与原始报告路径。
-- **2b. 核实 OCR 评论**：OCR 的每条评论都只是待核实声明——逐条对照代码 / 最小安全复现确认（Critical / High / Medium 必查）。能证实的才计入阻塞项（阻塞 = 影响验收标准或造成明确缺陷的已验证问题）；误报要给出反驳证据后丢弃；未核实的评论不得直接当结论。
-- **2c. 验收核对**：逐条核对验收标准，给出每条 PASS / FAIL + 证据；**亲自运行**验证命令，不轻信执行者的声称；检查越界修改、遗漏需求、回归（查看完整 diff 与相关调用点）。
-- 按 [references/briefs.md](references/briefs.md) 的格式输出并记账裁决记录：
-  - `Verdict: PASS` 或 `Verdict: FAIL`（任一验收标准未过、或存在任一已证实的阻塞问题即 FAIL）；
-  - 必须包含 OCR 评审摘要（模式 / 命令、覆盖情况、已证实发现、已排除误报、原始报告路径）、验收标准逐条证据、运行的验证命令与真实输出；阻塞问题给 file:line 与复现方式。
-- 评审过程不改动仓库文件（OCR 仅写会话记录 / 报告文件）。
-- **完成条件**：拿到含明确 Verdict、OCR 评审摘要与原始报告路径、逐条验收证据的裁决记录，并登记到台账。
+- **2a. OCR review (required)**: Follow the `open-code-review` skill to review the current workspace changes for this step (workspace mode, no `--from` / `--commit`):
+  - Business context = step goal + summary of user requirements + key acceptance criteria, passed via `--background` / `--background-file`;
+  - Default command: `ocr review --audience agent --analysis --format json --output <temp file> --background "<context>"`. For large diffs or long output, you must write to `--output` and **read it in full**; never truncate with `head` / `tail`;
+  - If the native provider is unavailable or the LLM connection fails, follow the `open-code-review-delegate` skill using `ocr delegate preview/rule` + the host model (get user consent before switching);
+  - Record `mode`, `reviewable_files`, each file's reviewed / skipped status (with reason), coverage rate, and original report path.
+- **2b. Verify OCR comments**: Every OCR comment is a claim to verify — check each against the code / a minimal safe reproduction (Critical / High / Medium always checked). Only verified issues count as blocking (blocking = verified issue affecting acceptance criteria or a clear defect); discard false positives with counter-evidence; unverified comments must not be treated as conclusions.
+- **2c. Acceptance check**: Check each acceptance criterion and give PASS / FAIL + evidence for each; **run the verification commands yourself**, do not trust the executor's claims; check for out-of-scope edits, missed requirements, regressions (review the full diff and related call sites).
+- Output and record the adjudication in the format from [references/briefs.md](references/briefs.md):
+  - `Verdict: PASS` or `Verdict: FAIL` (FAIL if any acceptance criterion fails or any verified blocking issue exists);
+  - Must include the OCR review summary (mode / command, coverage, confirmed findings, excluded false positives, original report path), per-criterion evidence, verification commands and real output; blocking issues require file:line and reproduction steps.
+- Do not modify repository files during review (OCR only writes session records / report files).
+- **Completion criteria**: An adjudication record with an explicit Verdict, OCR review summary and original report path, and per-criterion evidence is produced and entered in the ledger.
 
-### Step 3 — 主 agent：裁决、gac 提交推送与循环
-- **Verdict = FAIL**：不得进入下一步，也不得提交 / 推送。把裁决记录中的阻塞项精确附入新一轮执行 brief，回到 Step 1；下一轮修复后重新运行 OCR 评审并重新核实。
-- **Verdict = PASS**：评审完成 → 由**主 agent** 用 `gac` 提交并推送本步改动：
-  - 先看 `git status --short`，确认待提交内容只有本步已评审的改动；若有与本步无关的基线改动，只 `git add <本步文件>` 后执行 `gac -s -y --push`，禁止 `git add -A` 把无关改动卷入；
-  - 默认命令：`gac -y --push`（脚本化解析用 `gac -y --push --json`；只需预览时 `gac --dry-run`）；
-  - 不得用 `--force` 绕过 merge / rebase 保护，不得用 `--no-verify` 跳过 git 钩子（除非用户明确同意）；
-  - 推送后核对：`git log -1 --oneline` 确认本次提交、`git status -sb` 显示已同步上游、`git rev-list @{u}..HEAD` 为空；把 commit hash、分支、远端写入台账；
-  - **提交或推送失败**（模型 / 鉴权错误、无 TTY、无变更、钩子失败、非 fast-forward、无上游分支等）：该 step 不算关闭，按 [references/edge-cases.md](references/edge-cases.md) 处理（修复重试 / 设上游 / 报告阻塞）；不得标记 PASS 后带病前进；
-  - 提交与推送均成功后，才登记本步 PASS 并关闭本步，进入下一个 step。
-- **重试上限**：建议同一 step 最多 3 轮（执行 → OCR 评审与裁决 算一轮）。达到上限仍未 PASS → 停下，向用户报告：阻塞点、已尝试方案、轮次与证据；不要偷偷改标准或跳过。
-- **完成条件**：当前 step 已 PASS，相关改动已由 gac 提交并推送且证据入账；或已按上限停下并上报阻塞。
+### Step 3 — Main agent: adjudicate, gac commit + push, and loop
+- **Verdict = FAIL**: Do not proceed and do not commit / push. Attach the blocking items from the adjudication record verbatim to the next execution brief and return to Step 1; after the fix, run OCR review again and re-verify.
+- **Verdict = PASS**: Review is complete → the **main agent** commits and pushes this step's changes with `gac`:
+  - First check `git status --short` to confirm only this step's reviewed changes are pending; if there are unrelated baseline changes, only `git add <this step's files>` and then run `gac -s -y --push`; never use `git add -A` to drag in unrelated changes;
+  - Default command: `gac -y --push` (use `gac -y --push --json` for scripted parsing; `gac --dry-run` for preview only);
+  - Never use `--force` to bypass merge / rebase protection, never use `--no-verify` to skip git hooks (unless the user explicitly agrees);
+  - After push, verify: `git log -1 --oneline` confirms the commit, `git status -sb` shows synchronized with upstream, `git rev-list @{u}..HEAD` is empty; record commit hash, branch, and remote in the ledger;
+  - **Commit or push failure** (model / auth error, no TTY, nothing to commit, hook failure, non-fast-forward, no upstream branch, etc.): the step is not closed; handle per [references/edge-cases.md](references/edge-cases.md) (fix and retry / set upstream / report blocker); never mark PASS and move on with a broken state;
+  - Only after both commit and push succeed, register PASS for this step, close it, and move to the next step.
+- **Retry limit**: Suggest at most 3 rounds per step (execute → OCR review & adjudication counts as one round). If still not PASS at the limit → stop and report to the user: blocking points, approaches tried, rounds, and evidence; never silently change criteria or skip.
+- **Completion criteria**: Current step is PASS, the reviewed changes were committed and pushed via gac with evidence in the ledger; or the loop stopped at the retry limit and the blocker was reported.
 
-### Step 4 — 收尾（全部 step PASS 后）
-- 推荐做一次最终集成评审（主 agent 运行 OCR 分支范围评审并亲自核对）：覆盖跨 step 约束与用户整体目标；命令可用 `ocr review --audience agent --analysis --format json --from <基线ref> --to HEAD --output <临时文件> --background "<整体背景>"`，逐条核实评论并核验整体目标（含必要测试）。
-- 核对最终状态：工作区干净、当前分支已推送（`git status -sb`、`git rev-list @{u}..HEAD` 为空）、每个 step 的 commit hash 都在台账中；若集成评审发现问题 → 修复后重新走 OCR 评审，并通过 `gac -y --push` 提交推送修复。
-- 汇总输出：每个 step 的 PASS 证据、OCR 评审摘要与原始报告路径、commit hash / 推送分支、变更清单、未决风险 / 非阻塞建议。
-- 核对所有派发过的子代理任务都有结论；失败的委托要么已恢复 / 重派，要么已上报。
-- **完成条件**：所有 step 均为 PASS，集成结论、台账与推送状态齐全，工作区干净，无悬空任务。
+### Step 4 — Wrap-up (after all steps PASS)
+- Recommended: run a final integration review (main agent runs an OCR branch-range review and verifies personally): cover cross-step constraints and the user's overall goal; use `ocr review --audience agent --analysis --format json --from <base ref> --to HEAD --output <temp file> --background "<overall context>"`, verify every comment and check the overall goal (including necessary tests).
+- Verify final state: working tree clean, current branch pushed (`git status -sb`, `git rev-list @{u}..HEAD` empty), every step's commit hash is in the ledger; if integration review finds issues → fix, re-run OCR review, and commit + push the fix with `gac -y --push`.
+- Summary output: PASS evidence for each step, OCR review summaries and original report paths, commit hashes / pushed branch, change list, open risks / non-blocking suggestions.
+- Verify every dispatched subagent task has a conclusion; failed delegations must be recovered / re-dispatched or reported.
+- **Completion criteria**: All steps are PASS; integration conclusion, ledger, and push status are complete; working tree is clean; no dangling tasks.
 
-## 验收标准写法
+## Writing Acceptance Criteria
 
-- **可检查**：能用命令、测试、文件内容或 diff 客观判定。
-- **可穷尽**：覆盖该步全部要求，不留“顺便看看”。
-- 反例 vs 正例：
-  - 差：`接口工作正常` → 好：`POST /users 返回 201 且含 id；重复邮箱返回 409；pytest tests/api/test_users.py 全绿`
-  - 差：`清理代码` → 好：`删除 src/legacy/ 下全部文件；全仓库无 legacy_query 引用；pytest 全绿`
+- **Checkable**: objectively judgeable via commands, tests, file content, or diff.
+- **Exhaustive**: covers every requirement of the step; no "take a quick look".
+- Bad vs good examples:
+  - Bad: `The endpoint works` → Good: `POST /users returns 201 with id; duplicate email returns 409; pytest tests/api/test_users.py all green`
+  - Bad: `Clean up the code` → Good: `Delete all files under src/legacy/; no legacy_query references in the repo; pytest all green`
 
-## 主 agent 放行前检查单
+## Main Agent Pre-Release Checklist
 
-每个 step 进入下一步之前逐项核对：
+Check every item before moving a step to the next:
 
-- [ ] 执行结果已读取（不是“应该做完了”）
-- [ ] OCR 评审已运行（不是执行者自评），报告中有 OCR 摘要（模式、覆盖率、原始报告路径）
-- [ ] OCR 评论已逐条核实，误报有反驳证据；阻塞项全部关闭
-- [ ] 验收标准已逐条核对且有证据（亲自运行验证命令）
-- [ ] Verdict 为 `PASS`；没有把 FAIL 当 PASS
-- [ ] PASS 后已由主 agent 用 `gac` 提交并推送；commit hash 与推送状态已核对并入账
-- [ ] 以上全部满足，才允许开始下一个 step
+- [ ] Execution result was read (not "it should be done")
+- [ ] OCR review was run (not executor self-review), and the report has an OCR summary (mode, coverage, original report path)
+- [ ] OCR comments were verified one by one; false positives have counter-evidence; all blocking items closed
+- [ ] Acceptance criteria were checked one by one with evidence (verification commands run in person)
+- [ ] Verdict is `PASS`; no FAIL treated as PASS
+- [ ] After PASS, the main agent committed and pushed with `gac`; commit hash and push status verified and recorded in the ledger
+- [ ] Only when all of the above hold may the next step begin
 
-## 反模式
+## Anti-Patterns
 
-| 反模式 | 后果 | 正确做法 |
+| Anti-pattern | Consequence | Correct approach |
 |---|---|---|
-| 主 agent 自己写代码自己验收 | 自证偏差 | 派执行 agent，再跑 OCR 评审 |
-| 让执行 agent 自己跑 OCR / “顺便验一下” | 自证偏差、评审被绕过 | 主 agent 运行 OCR 并核实 |
-| 跳过 OCR 评审，只靠执行者描述 + 口头检查 | 评审流于形式 | 主 agent 必须运行 OCR 评审并核实评论 |
-| OCR 评论不核实直接当结论 | 误报引发无效循环或漏判 | 逐条核对代码 / 复现，误报给出反驳证据 |
-| 用 `head` / `tail` 截断 OCR 输出 | 漏掉早期评论 | `--output` 落盘后完整读取 |
-| 只看 OCR 不亲自跑验收命令 | 验收证据缺失 | 亲自运行验证并贴真实输出 |
-| 未 PASS 就开下一步 / 合并步骤 | 错误累积、难以定位 | 一步一闭环 |
-| 验收标准写成形容词 | 无法判定 PASS / FAIL | 写成可检查的条件 |
-| FAIL 后把整段对话倒给执行者 | 噪声大、改动跑偏 | 只附精确阻塞项与证据 |
-| 无限重试或偷偷放宽标准 | 死循环 / 虚假通过 | 3 轮上限，停下上报 |
-| 异步派发后不等待、不读结果 | 凭臆测前进 | 等结果返回并读取输出 |
-| 把失败通知当完成 | 漏交付 | 读输出，恢复或重派 |
-| 未 PASS 就 gac 提交 / 推送 | 把缺陷固化进历史 | 仅 PASS 后由主 agent 提交推送 |
-| 用 `git add -A` 或宽范围 gac 把无关改动一起提交 | 污染提交 | 仅提交本步已评审文件（`gac -s -y --push`） |
-| 提交 / 推送失败还标记 step PASS | 交付状态不实 | 不算关闭，修复重试或上报阻塞 |
-| 擅自 `--force` / `--no-verify` 绕过 gac 保护 | 破坏历史 / 跳过质量门 | 仅在用户明确同意时使用 |
-| 照搬某框架的工具名 | 换框架就失效 | 按能力形态对号入座 |
+| Main agent writes code and verifies it itself | Self-confirmation bias | Dispatch execution agent, then run OCR review |
+| Letting the execution agent run OCR / "verify as well" | Self-confirmation bias, review bypassed | Main agent runs OCR and verifies |
+| Skipping OCR review and relying on executor's description + verbal checks | Review becomes a rubber stamp | Main agent must run OCR review and verify comments |
+| Treating OCR comments as conclusions without verification | False positives cause wasted loops or missed defects | Check each comment against code / reproduction; give counter-evidence for false positives |
+| Truncating OCR output with `head` / `tail` | Early comments are lost | Write with `--output` and read in full |
+| Only reading OCR without running acceptance commands | Missing acceptance evidence | Run verification in person and paste real output |
+| Moving on / merging steps before PASS | Errors accumulate and are hard to locate | One loop per step |
+| Acceptance criteria written as adjectives | Cannot judge PASS / FAIL | Write checkable conditions |
+| Dumping the whole conversation to the executor after FAIL | Noise, changes go off-track | Attach only precise blocking items and evidence |
+| Retrying infinitely or quietly loosening criteria | Infinite loop / fake pass | 3-round limit, stop and report |
+| Not waiting or reading results after async dispatch | Proceeding on guesses | Wait for results and read output |
+| Treating a failure notification as completion | Missed deliverables | Read output, recover or re-dispatch |
+| gac commit / push before PASS | Defects fossilized in history | Main agent commits only after PASS |
+| `git add -A` or broad gac commit dragging unrelated changes | Polluted commits | Commit only this step's reviewed files (`gac -s -y --push`) |
+| Marking a step PASS after commit / push failure | False delivery state | Not closed; fix and retry or report blocker |
+| Using `--force` / `--no-verify` to bypass gac protection | Broken history / skipped quality gates | Only with explicit user consent |
+| Copying one framework's tool names | Breaks when framework changes | Match by capability form |
 
-## 参考文件
+## Reference Files
 
-- 执行 brief 模板、OCR 评审与裁决记录格式、台账模板 → [references/briefs.md](references/briefs.md)
-- 跨框架适配细节（pi / Claude Code / Codex / 执行形态 A、B、C）→ [references/framework-adapters.md](references/framework-adapters.md)
-- 失败分类与处理（含 OCR / gac 故障）、任务类型映射、完整示例、OCR 与 gac 速查 → [references/edge-cases.md](references/edge-cases.md)
+- Execution brief template, OCR review & adjudication record format, ledger template → [references/briefs.md](references/briefs.md)
+- Cross-framework adaptation details (pi / Claude Code / Codex / execution forms A, B, C) → [references/framework-adapters.md](references/framework-adapters.md)
+- Failure classification and handling (incl. OCR / gac failures), task-type mapping, full example, OCR & gac cheat sheet → [references/edge-cases.md](references/edge-cases.md)

@@ -1,142 +1,142 @@
-# 派单模板、裁决记录与台账
+# Dispatch Templates, Adjudication Record, and Ledger
 
-本文件是 [SKILL.md](../SKILL.md) 的配套参考。所有模板都用通用角色名（主 agent / 执行 agent / OCR 评审），任何框架都可以直接套用；把方括号内容替换成实际信息即可。
+This file accompanies [SKILL.md](../SKILL.md). All templates use generic role names (main agent / execution agent / OCR review) and can be applied directly in any framework; replace the bracketed parts with actual information.
 
-## 目录
+## Contents
 
-- [一、执行 agent brief（含重试增量）](#一执行-agent-brief含重试增量)
-- [二、OCR 评审与裁决记录（主 agent 执行）](#二ocr-评审与裁决记录主-agent-执行)
-- [三、主 agent 台账](#三主-agent-台账)
-- [四、派发与等待检查](#四派发与等待检查)
+- [1. Execution agent brief (incl. retry delta)](#1-execution-agent-brief-incl-retry-delta)
+- [2. OCR review and adjudication record (run by main agent)](#2-ocr-review-and-adjudication-record-run-by-main-agent)
+- [3. Main agent ledger](#3-main-agent-ledger)
+- [4. Dispatch and wait checklist](#4-dispatch-and-wait-checklist)
 
-## 一、执行 agent brief（含重试增量）
+## 1. Execution agent brief (incl. retry delta)
 
-派给执行 agent 的完整任务书。subagent 看不到主 agent 的对话历史，必须自包含。
+A complete task brief for the execution agent. Subagents cannot see the main agent's conversation history, so it must be self-contained.
 
 ```
-你是「执行 agent」，只负责完成下面这一个 step，不负责评审、不提交代码。
+You are the "execution agent". You are only responsible for completing this one step; you do not review your work and do not commit code.
 
-## 任务背景
-<一句话：项目/需求背景，以及本 step 在整体中的位置。>
+## Task background
+<One sentence: project / requirement background and where this step sits in the overall plan.>
 
-## 本步目标
-<具体、可交付的结果。>
+## Step goal
+<Concrete, deliverable outcome.>
 
-## 范围
-- 允许修改：<文件 / 目录>
-- 不要触碰：<文件 / 目录 / 不相关的模块>
-- 前置状态：<已完成的前置 step / 现有实现摘要 / 相关路径>
+## Scope
+- Allowed to modify: <files / directories>
+- Must not touch: <files / directories / unrelated modules>
+- Preconditions: <completed prior steps / existing implementation summary / relevant paths>
 
-## 验收标准（主 agent 会逐条核对，并用 OCR 评审改动）
-1. <可检查的条件>
-2. <可检查的条件>
+## Acceptance criteria (the main agent checks each one and reviews changes with OCR)
+1. <Checkable condition>
+2. <Checkable condition>
 ...
 
-## 验证命令
-- `<command>`：期望 <输出 / 退出码>
+## Verification commands
+- `<command>`: expect <output / exit code>
 - ...
 
-## 上轮评审失败证据（重试时填写；首轮删除本节）
-OCR / 验收中已证实的阻塞项：
-1. <file:line 问题描述> — 复现：<命令或步骤>
+## Previous review failure evidence (fill on retry; delete this section on the first round)
+Blocking items confirmed by OCR / acceptance checks:
+1. <file:line description> — reproduce: <command or steps>
 
-## 交付要求
-- 实际修改文件并保存（或调研任务给出结论与证据）；改动留在工作区。
-- 不要 git commit / git push，不要自行运行 OCR 评审。
-- 回复中给出：修改清单（file:line）、验证命令与真实输出、未决风险 / 未做的事。
-- 不要声称未经验证的结论；验证失败要如实报告。
+## Deliverables
+- Actually modify and save files (or for investigation tasks, give conclusions and evidence); leave changes in the working tree.
+- Do not git commit / git push, and do not run OCR review yourself.
+- In your reply include: change list (file:line), verification commands and real output, remaining risks / things not done.
+- Do not claim unverified conclusions; report failed verification honestly.
 ```
 
-**重试增量**（追加在 brief 末尾，或替换「上轮评审失败证据」）：
+**Retry delta** (append to the end of the brief, or replace "Previous review failure evidence"):
 
 ```
-## 上轮评审 FAIL，请修复以下阻塞项
-1. <阻塞项 1：file:line + 期望行为 + 复现方式>
-2. <阻塞项 2>
-只修复这些阻塞项，不要改动范围外内容；修完重新运行验证命令并回报完整输出。
+## Previous review FAIL — fix these blocking items
+1. <blocking item 1: file:line + expected behavior + reproduction>
+2. <blocking item 2>
+Fix only these blocking items; do not modify anything out of scope; re-run the verification commands afterwards and report full output.
 ```
 
-## 二、OCR 评审与裁决记录（主 agent 执行）
+## 2. OCR review and adjudication record (run by main agent)
 
-评审阶段不再派「检验 agent」：由主 agent 直接运行 OCR 评审，亲自核实 OCR 评论与验收标准，并按下面格式产出裁决记录（写入台账/回复）。
+The review stage no longer dispatches a "verifier agent": the main agent runs OCR review directly, verifies OCR comments and acceptance criteria in person, and produces the adjudication record below (entered in the ledger / reply).
 
-**运行 OCR（workspace 模式，评审当前工作区本步改动）**：
+**Run OCR (workspace mode, reviewing current workspace changes for this step)**:
 
 ```bash
 ocr review --audience agent --analysis --format json \
-  --output <临时文件> \
-  --background "<本步目标 + 用户需求摘要 + 验收标准要点>"
+  --output <temp file> \
+  --background "<step goal + summary of user requirements + key acceptance criteria>"
 ```
 
-- 大 diff / 输出较长时必须 `--output` 落盘后完整读取，禁止 `head` / `tail` 截断。
-- 原生 provider 不可用或 LLM 连接失败时，按 `open-code-review-delegate` skill 用 `ocr delegate preview/rule` + 宿主模型评审（切换前需用户同意）。
-- 记录 `mode`、`reviewable_files`、每文件 reviewed / skipped（含原因）、覆盖率、原始报告路径。
+- For large diffs / long output, you must write to `--output` and read it in full; never truncate with `head` / `tail`.
+- If the native provider is unavailable or the LLM connection fails, follow the `open-code-review-delegate` skill using `ocr delegate preview/rule` + the host model (get user consent before switching).
+- Record `mode`, `reviewable_files`, each file's reviewed / skipped status (with reason), coverage rate, and original report path.
 
-**核实要求**：
+**Verification requirements**:
 
-1. OCR 的每条评论都是待核实声明：对照代码 / 最小安全复现确认（Critical / High / Medium 必查）。
-2. 证实且影响验收标准或构成明确缺陷的 → 计入阻塞项；误报 → 给出反驳证据后丢弃。
-3. 亲自逐条核对验收标准，亲自运行验证命令并附真实输出，不轻信执行者声称。
-4. 检查越界修改、遗漏需求、回归（查看完整 diff 与相关调用点）。
-5. 严格按下方格式输出；任一验收标准未过或存在任一已证实的阻塞问题即 `Verdict: FAIL`。
+1. Every OCR comment is a claim to verify: check against code / a minimal safe reproduction (Critical / High / Medium always checked).
+2. Confirmed issues affecting acceptance criteria or constituting a clear defect → blocking items; false positives → discard with counter-evidence.
+3. Check each acceptance criterion in person; run verification commands in person and include real output; do not trust the executor's claims.
+4. Check for out-of-scope edits, missed requirements, regressions (review the full diff and related call sites).
+5. Output strictly in the format below; `Verdict: FAIL` if any acceptance criterion fails or any verified blocking issue exists.
 
 ```
 Verdict: PASS | FAIL
 
-## 验收标准核对
-- [x] <criterion 1> — 证据：<命令输出 / file:line / diff 摘要>
-- [ ] <criterion 2> — 证据：<为什么未通过>
+## Acceptance criteria check
+- [x] <criterion 1> — evidence: <command output / file:line / diff summary>
+- [ ] <criterion 2> — evidence: <why it failed>
 
-## 运行的验证
-- `<command>` → <退出码与关键输出>
+## Verification run
+- `<command>` → <exit code and key output>
 
-## 阻塞问题（FAIL 时必填）
-- <file:line> <问题描述> — 复现：<命令 / 步骤>（来源：验收标准 / OCR 已证实）
+## Blocking issues (required on FAIL)
+- <file:line> <description> — reproduce: <command / steps> (source: acceptance criteria / confirmed by OCR)
 
-## OCR 评审摘要
-- 模式 / 命令：<native / delegate；命令摘要>
-- 覆盖：total_files=<n>，reviewed=<n>，skipped=<n>（逐个原因），coverage_rate=<x%>
-- 原始报告：<输出文件路径>
-- 已证实问题：<file:line 严重级别 问题与核实证据>（无则写“无”）
-- 已排除误报：<评论要点 + 反驳证据>（无则写“无”）
+## OCR review summary
+- Mode / command: <native / delegate; command summary>
+- Coverage: total_files=<n>, reviewed=<n>, skipped=<n> (reason for each), coverage_rate=<x%>
+- Original report: <output file path>
+- Confirmed issues: <file:line severity description and verification evidence> ("none" if none)
+- Excluded false positives: <comment summary + counter-evidence> ("none" if none)
 
-## 非阻塞建议（可选，不参与裁决）
+## Non-blocking suggestions (optional, not part of the verdict)
 - ...
 ```
 
-裁决规则：
+Adjudication rules:
 
-- 所有验收标准勾选通过、无阻塞问题（含已证实的 OCR 阻塞项）→ `PASS`。
-- 任一验收标准未通过，或发现越界修改 / 回归 / 篡改验证结果 / 已证实的阻塞缺陷 → `FAIL`。
-- OCR 无法运行、覆盖不完整且受影响文件未手工核对 → 未完成评审，不得判 PASS；解决环境问题后重跑，或报告阻塞。
-- 执行者自称完成不算数；只有主 agent 有权登记裁决结果。
-- `PASS` 后由主 agent 运行 `gac` 提交并推送（默认 `gac -y --push`），核对 commit 与推送成功后才关闭本步。
+- All acceptance criteria checked and no blocking issues (including confirmed OCR blocking issues) → `PASS`.
+- Any acceptance criterion fails, or out-of-scope edits / regressions / tampered verification results / confirmed blocking defects are found → `FAIL`.
+- OCR cannot run, coverage is incomplete, and affected files were not manually checked → review is incomplete, never judge PASS; resolve environment issues and re-run, or report a blocker.
+- The executor's self-claim does not count; only the main agent registers the verdict.
+- After `PASS`, the main agent runs `gac` to commit and push (default `gac -y --push`), and closes the step only after verifying commit and push succeeded.
 
-## 三、主 agent 台账
+## 3. Main agent ledger
 
-主 agent 在规划阶段建表，每步更新；这是唯一权威进度记录。
+The main agent creates the table during planning and updates it every step; this is the sole authoritative progress record.
 
 ```
-| Step | 目标 | 验收标准（要点） | 执行结果（委托 id / 摘要） | 裁决结果（Verdict / OCR 报告） | 证据 | 轮次 | 提交 / 推送（hash / 分支） | 状态 |
+| Step | Goal | Acceptance criteria (key points) | Execution result (delegation id / summary) | Verdict (Verdict / OCR report) | Evidence | Round | Commit / push (hash / branch) | Status |
 |---|---|---|---|---|---|---|---|---|
-| 1 | ... | ... | ... | PASS / <OCR 报告路径> | <命令输出 / 文件路径> | 1 | abc1234 / origin/main | PASS |
-| 2 | ... | ... | ... | FAIL → 修复中 | ... | 2 | - | 循环中 |
-| 3 | ... | ... | 待派发 | - | - | 0 | - | 待执行 |
+| 1 | ... | ... | ... | PASS / <OCR report path> | <command output / file path> | 1 | abc1234 / origin/main | PASS |
+| 2 | ... | ... | ... | FAIL → fixing | ... | 2 | - | looping |
+| 3 | ... | ... | To dispatch | - | - | 0 | - | pending |
 ```
 
-状态取值：`待执行` / `执行中` / `评审中` / `循环中` / `已评审待提交` / `已提交待推送` / `PASS` / `阻塞`。
+Status values: `pending` / `executing` / `reviewing` / `looping` / `reviewed, pending commit` / `committed, pending push` / `PASS` / `blocked`.
 
-放行前检查（与 SKILL.md 一致）：执行结果已读、主 agent 已运行 OCR 并逐条核实评论、`Verdict: PASS` 且逐条有证据、阻塞项清零、证据入账、已用 gac 提交并推送成功（hash 与分支入账）。
+Pre-release checks (consistent with SKILL.md): execution result read; main agent ran OCR and verified every comment; `Verdict: PASS` with per-criterion evidence; blocking items closed; evidence in ledger; changes committed and pushed via gac (hash and branch recorded).
 
-## 四、派发与等待检查
+## 4. Dispatch and wait checklist
 
-不同框架的派发机制不同，但检查项相同：
+Dispatch mechanics differ by framework, but the checks are the same:
 
-- [ ] 任务书自包含，不引用主 agent 对话里的“上面那个文件”之类指代。
-- [ ] 执行 agent 是独立上下文（形态 A / B）；形态 C 在计划里注明“单 agent 执行”。
-- [ ] 派发后有明确的“取结果”动作：等待工具返回、读取结果文件、或读取一次性调用的输出。
-- [ ] 收到失败 / 超时 / 取消通知时：先读已产出的内容，再决定恢复同一会话、重派或上报；不当作完成。
-- [ ] step 开始时工作区干净（或已区分基线无关改动），OCR workspace 评审与 gac 提交只覆盖本步改动。
-- [ ] 主 agent 已运行 OCR 评审并核实评论，评审记录包含 OCR 摘要与原始报告路径。
-- [ ] PASS 后由主 agent 运行 `gac -y --push`（有无关基线改动时先 `git add <本步文件>` 再 `gac -s -y --push`），核对 commit 与推送成功后才派发下一步。
-- [ ] 异步框架中，不并行派发有顺序依赖的 step；只有当前 step PASS（且已提交推送）后才派发下一步。
+- [ ] Brief is self-contained; no references like "the file above" from the main agent's conversation.
+- [ ] Execution agent runs in an independent context (Form A / B); for Form C, note "single-agent execution" in the plan.
+- [ ] After dispatch there is an explicit "fetch result" action: wait tool returns, read result file, or read output of a one-shot call.
+- [ ] On failure / timeout / cancellation notification: read what was produced first, then decide to resume the same session, re-dispatch, or report; never treat it as completion.
+- [ ] Working tree is clean at step start (or baseline unrelated changes are separated), so OCR workspace review and gac commit cover only this step's changes.
+- [ ] Main agent ran OCR review and verified comments; the review record includes the OCR summary and original report path.
+- [ ] After PASS, main agent runs `gac -y --push` (if unrelated baseline changes exist, `git add <this step's files>` then `gac -s -y --push`); dispatch the next step only after verifying commit and push succeeded.
+- [ ] In async frameworks, do not dispatch steps with sequential dependencies in parallel; dispatch the next step only after the current step PASS (and is committed + pushed).
