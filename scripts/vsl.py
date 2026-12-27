@@ -152,9 +152,27 @@ def find_key(obj, keys):
     return None
 
 
+def contains_skipped_files(data, in_coverage=False):
+    """Look for explicit evidence of omitted files, including nested reports."""
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key == "skipped_files" or (in_coverage and key == "skipped"):
+                if isinstance(value, str):
+                    if value.strip() not in ("", "0", "[]", "{}"):
+                        return True
+                elif value:
+                    return True
+            if contains_skipped_files(value, key == "coverage"):
+                return True
+    elif isinstance(data, list):
+        return any(contains_skipped_files(value) for value in data)
+    return False
+
+
 def coverage_from_report(data):
     """Return True/False if coverage completeness is detectable, else None."""
-    skipped = find_key(data, ["skipped_files"])
+    if contains_skipped_files(data):
+        return False
     total = find_key(data, ["total_files"])
     reviewed = find_key(data, ["reviewed_files"])
     rate = None
@@ -167,27 +185,18 @@ def coverage_from_report(data):
             rate = cov.get("rate", cov.get("coverage_rate", rate))
             total = cov.get("total", total)
             reviewed = cov.get("reviewed", reviewed)
-            if cov.get("skipped"):
-                return False
+    known = []
     try:
-        if rate is not None and float(rate) == 1.0:
-            return True
-        if rate is not None and float(rate) != 1.0:
-            return False
+        if rate is not None:
+            known.append(float(rate) == 1.0)
     except (TypeError, ValueError):
         pass
     try:
         if total is not None and reviewed is not None:
-            return int(total) == int(reviewed)
+            known.append(int(total) == int(reviewed))
     except (TypeError, ValueError):
         pass
-    if skipped not in (None, "", "[]", []):
-        try:
-            if isinstance(skipped, (list, dict)) and len(skipped) > 0:
-                return False
-        except Exception:
-            pass
-    return None
+    return all(known) if known else None
 
 
 # --------------------------------------------------------------------------
@@ -501,6 +510,7 @@ def cmd_commit(args):
         die("workspace differs from reviewed candidate; PASS invalidated; re-snapshot/re-review")
     if not shutil.which("gac"):
         die("gac CLI not found in PATH")
+    commit_ref = git_out("symbolic-ref", "-q", "HEAD", check=False)
     p = run([shutil.which("gac") or "gac", "-y"], check=False)
     if p.returncode != 0:
         step["note"] = f"gac failed: {(p.stderr or p.stdout).strip()[:500]}"
@@ -515,6 +525,7 @@ def cmd_commit(args):
     if head_tree != step["candidate_tree_hash"] or parent != step["step_base_commit"]:
         step["status"] = "needs_recovery"
         step["bad_commit"] = new_head
+        step["bad_ref"] = commit_ref
         step["note"] = (
             "committed tree/parent mismatch: "
             f"HEAD^{{tree}}={head_tree} candidate={step['candidate_tree_hash']} "
@@ -538,11 +549,16 @@ def cmd_recover(args):
     if args.soft_reset:
         if step["status"] != "needs_recovery":
             die("soft-reset recovery requires status 'needs_recovery'")
+        if not step.get("bad_commit") or git_out("rev-parse", "HEAD") != step["bad_commit"]:
+            die("HEAD differs from recorded bad commit; refusing soft-reset recovery")
+        if "bad_ref" in step and git_out("symbolic-ref", "-q", "HEAD", check=False) != step["bad_ref"]:
+            die("current branch differs from recorded recovery branch; refusing soft-reset recovery")
         run(["git", "reset", "--soft", step["step_base_commit"]])
         remove_worktree(step.get("candidate_worktree"))
         step["status"] = "failed"
         step["verdict"] = "FAIL"
         step["bad_commit"] = None
+        step.pop("bad_ref", None)
         step["candidate_commit"] = None
         step["candidate_tree_hash"] = None
         step["note"] = "recovered by soft reset to step_base_commit; re-run snapshot/review (range covers all changes)"
