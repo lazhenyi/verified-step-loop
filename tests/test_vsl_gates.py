@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import subprocess
 import tempfile
 import unittest
@@ -66,6 +67,54 @@ class Gates(unittest.TestCase):
     def test_coverage_fraction(self):
         self.assertFalse(vsl.coverage_from_report({"coverage_rate": 80}))
         self.assertTrue(vsl.coverage_from_report({"coverage_rate": 1.0}))
+
+    def test_coverage_rejects_skipped_files(self):
+        for report in (
+            {"coverage_rate": 1.0, "skipped_files": ["src/file.py"]},
+            {"total_files": 5, "reviewed_files": 5, "skipped_files": ["src/file.py"]},
+            {"results": {"skipped_files": ["src/file.py"]}, "coverage_rate": 1.0},
+            {"coverage": {"rate": 1.0, "skipped": ["src/file.py"]}},
+            {"coverage_rate": 1.0, "skipped_files": 1},
+        ):
+            with self.subTest(report=report):
+                self.assertIs(vsl.coverage_from_report(report), False)
+        self.assertIs(vsl.coverage_from_report({"coverage_rate": 1.0, "skipped_files": []}), True)
+        self.assertIs(vsl.coverage_from_report({"skipped_files": []}), None)
+        self.assertIs(vsl.coverage_from_report({"coverage_rate": 1.0, "other": {"skipped": 1}}), True)
+
+    def test_coverage_rejects_conflicting_totals(self):
+        self.assertIs(vsl.coverage_from_report({"coverage_rate": 1.0, "total_files": 5, "reviewed_files": 4}), False)
+
+    def test_recover_does_not_rewind_unrelated_commit(self):
+        self.freeze()
+        self.git("commit", "--allow-empty", "-qm", "bad")
+        bad_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        state_path = self.root / ".git" / "vsl" / "state.json"
+        state = json.loads(state_path.read_text())
+        state["steps"][0].update(status="needs_recovery", bad_commit=bad_commit)
+        state_path.write_text(json.dumps(state))
+        self.git("commit", "--allow-empty", "-qm", "unrelated")
+        before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        self.cli("recover", "--step", "1", "--soft-reset", ok=False)
+        after = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        self.assertEqual(after, before)
+        self.assertEqual(json.loads(state_path.read_text())["steps"][0]["status"], "needs_recovery")
+
+    def test_recover_refuses_different_branch_at_bad_commit(self):
+        self.freeze()
+        self.git("commit", "--allow-empty", "-qm", "bad")
+        bad_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        bad_ref = subprocess.check_output(["git", "symbolic-ref", "HEAD"], cwd=self.root, text=True).strip()
+        state_path = self.root / ".git" / "vsl" / "state.json"
+        state = json.loads(state_path.read_text())
+        state["steps"][0].update(status="needs_recovery", bad_commit=bad_commit, bad_ref=bad_ref)
+        state_path.write_text(json.dumps(state))
+        self.git("checkout", "-qb", "other-branch")
+        self.cli("recover", "--step", "1", "--soft-reset", ok=False)
+        self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip(), bad_commit)
+        self.git("checkout", "-q", bad_ref.removeprefix("refs/heads/"))
+        self.cli("recover", "--step", "1", "--soft-reset")
+        self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip(), state["steps"][0]["step_base_commit"])
 
     def test_artifact_digest(self):
         digest = vsl.sha256_file(self.criteria)
